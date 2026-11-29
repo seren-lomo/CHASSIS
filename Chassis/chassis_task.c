@@ -1304,10 +1304,10 @@ void ChassisReference(void)
             stand_rc_drive_armed = true;
         }
 
-        const float v_target = stand_rc_drive_armed ?forward_dir * forward * 0.50f : 0.0f;
-        const float yaw_rate_target = stand_rc_drive_armed ?yaw_dir * turn * 0.90f : 0.0f;
+        const float v_target = stand_rc_drive_armed ?forward_dir * forward * 0.90f : 0.0f;
+        const float yaw_rate_target = stand_rc_drive_armed ?yaw_dir * turn * 2.00f : 0.0f;
         const float dv = 0.80f * dt;
-        const float dw = 2.00f * dt;
+        const float dw = 6.00f * dt;
         const State_t *state = &CHASSIS.fdb.state;
         float *ref = CHASSIS.lqr.wbr_xref;
 
@@ -1322,7 +1322,7 @@ void ChassisReference(void)
         if (ref[3] != 0.0f && isfinite(state->yaw))
         {
             const float lead = theta_format(ref[2] - state->yaw) + ref[3] * dt;
-            ref[2] = theta_format(state->yaw + fp32_constrain(lead, -0.20f, 0.20f));
+            ref[2] = theta_format(state->yaw + fp32_constrain(lead, -0.45f, 0.45f));
         }
     }
 

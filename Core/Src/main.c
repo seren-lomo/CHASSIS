@@ -134,13 +134,13 @@ int main(void)
 		FDCAN1_Config();
 	FDCAN2_Config();
   FDCAN3_Config();
-	
+//	HAL_Delay(1000);
 //	MotorInit(&CHASSIS.joint_motor[2],
 //          3, JOINT_CAN, DM_8009,
 //          J0_DIRECTION, 1, DM_MODE_MIT);
 
 //DmEnable(&CHASSIS.joint_motor[2]);
-
+//HAL_Delay(5);
 //	MotorInit(&CHASSIS.joint_motor[3],
 //          4, JOINT_CAN, DM_8009,
 //          J0_DIRECTION, 1, DM_MODE_MIT);
@@ -167,7 +167,7 @@ int main(void)
   osKernelInitialize();  /* Call init function for freertos objects (in cmsis_os2.c) */
   MX_FREERTOS_Init();
 
-  /* Start scheduler */
+//  /* Start scheduler */
   osKernelStart();
 
   /* We should never get here as control is now taken by the scheduler */
