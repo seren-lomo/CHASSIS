@@ -28,28 +28,18 @@ static LowPassFilter_t s_dot_filter;
 static LowPassFilter_t leg_dtheta_filter[2];
 static LowPassFilter_t body_phi_dot_filter;
 
-Chassis_s CHASSIS = {.imu = &chassis_imu};
-volatile ChassisDebug_s g_chassis_debug; 
-static bool stand_rc_drive_armed;
-#define rc_deadband_limit(input, output, dealine)          \
-{                                                      \
-        if ((input) > (dealine) || (input) < -(dealine)) { \
-            (output) = (input);                            \
-        } else {                                           \
-            (output) = 0;                                  \
-        }                                                  \
-}
-
-
-enum
-{
-    STAND_OFF,
-    STAND_SUPPORT,
-    STAND_BALANCE,//Õı³£Æ½ºâ
-    STAND_RISING,//ÊÜ¿ØÆğÁ¢
-    STAND_FIXED_BALANCE,//¹Ì¶¨ÍÈ¸ßÆ½ºâ
-    STAND_FIXED_SUPPORT_HOLD  /* Mode only; request stays STAND_FIXED_BALANCE. */
+//Chassis_s CHASSIS = {.imu = &chassis_imu};
+//³õÊ¼»¯
+Chassis_s CHASSIS = {
+    .imu = &chassis_imu,
+    .mode = CHASSIS_POWERLESS,
+    .last_mode = CHASSIS_POWERLESS
 };
+volatile ChassisDebug_s g_chassis_debug; 
+static bool stand_rc_start_armed;
+static bool stand_rc_drive_selected;
+static bool stand_rc_drive_armed;
+
 
 enum
 {
@@ -60,7 +50,10 @@ enum
     STAND_LQR_INVALID,
     STAND_INVALID_REQUEST,
     STAND_RISE_TIMEOUT,
-    STAND_FIXED_NOT_READY
+    STAND_RISE_CLEARANCE_INVALID,
+    STAND_SELFON_POSE_INVALID,
+    STAND_SELFON_TIMEOUT,
+    STAND_SELFON_JOINT_LIMIT
 };//ÍË³ö¹ÊÕÏÔ­Òò
 
 enum
@@ -79,14 +72,16 @@ enum
     STAND_POSE_RUNNING,
     STAND_POSE_ENTERING,
     STAND_POSE_SUPPORTED,
-    STAND_POSE_FIXED_ENTRY
+    STAND_POSE_GROUND,
 };
 
 enum
 {
     STAND_RISE_IDLE,
     STAND_RISE_LIFT,
-    STAND_RISE_RECENTER
+    STAND_RISE_RECENTER,
+    STAND_RISE_HOLD,
+    STAND_RISE_PREPOSITION
 };
 
 typedef struct
@@ -97,25 +92,30 @@ typedef struct
 
 /* Keep the phase limits together so the check and snapshot use the same values. */
 //×î´ó»úÌåÇ°ºó¸©Ñö½Ç£¨body_phi_rad£©ºÍ×óÓÒÍÈÇãĞ±½Ç£¨leg_theta_rad£©
+//static const StandPoseLimits_s stand_pose_limits[] = {
+//    [STAND_POSE_RUNNING]   = {0.2618f, 0.5236f},
+//    [STAND_POSE_ENTERING]  = {0.13962634f, 0.26179939f}, /* 8 deg body, 15 deg leg */
+//    [STAND_POSE_SUPPORTED] = {0.2618f, 0.6109f},
+//    [STAND_POSE_GROUND]     = {0.6109f, 1.3962634f}, /* Only while preparing from the belly. */
+//};
 static const StandPoseLimits_s stand_pose_limits[] = {
-    [STAND_POSE_RUNNING]   = {0.2618f, 0.5236f},
-    [STAND_POSE_ENTERING]  = {0.13962634f, 0.26179939f}, /* 8 deg body, 15 deg leg */
-    [STAND_POSE_SUPPORTED] = {0.2618f, 0.6109f},
-    [STAND_POSE_FIXED_ENTRY] = {0.13962634f, 0.17453293f} /* 8 deg body, 10 deg leg */
+    [STAND_POSE_RUNNING]   = {0.7854f, 0.7854f},     /* ½Ó¹ÜÔËĞĞÆÚ£º45 deg ¸©Ñö£¬45 deg ÍÈ½Ç£¬·À³­ÆğË²¼äÎó±¨ fault=3 */
+    [STAND_POSE_ENTERING]  = {0.6981f, 0.6109f},     /* ÇĞÈëÆ½ºâ´°£º40 deg ¸©Ñö£¨¸²¸Çµ±Ç° >28.6¡ã ³ÅµØ½Ç£©£¬35 deg ÍÈ½Ç */
+    [STAND_POSE_SUPPORTED] = {0.6981f, 0.6109f},     /* Ì§ÉıÖ§³ÅÆÚ£º40 deg ¸©Ñö£¬35 deg ÍÈ½Ç */
+    [STAND_POSE_GROUND]    = {0.7854f, 1.3962634f},  /* Å¿µØÊÕÍÈÆÚ£º45 deg ¸©Ñö£¬80 deg ÍÈ½Ç */
 };
 
+
+/* ÇĞÎŞÁ¦ºóµÄ¶ÌÔİËÙ¶È×èÄá£¬·ÀÖ¹ 450N Æøµ¯»ÉË²¼äµ¯Æğ */
+static const float stand_powerless_damp_kd = 6.5f;             /* ×èÄáÏµÊı N¡¤m/(rad/s)£¬Æ«¿ì¿É¼Óµ½ 6.0~8.0 */
+static const float stand_powerless_damp_tor_limit_nm = 16.0f;  /* µ¥¹Ø½Ú×èÄáÁ¦¾ØÉÏÏŞ N¡¤m */
+static const uint32_t stand_powerless_damp_ms = 1500U;         /* ×èÄá³ÖĞøÊ±¼ä 1.5 s£¬ÂäµØºó×Ô¶¯±ä´¿ÁãÁ¦ */
+static bool stand_powerless_damp_active;
+static uint32_t stand_powerless_damp_start_tick;
+
+//
+static const float lqr_pos_error_limit_m    = 0.35f;      /* Î»ÒÆÎó²îÏŞ·ù×î´óÎ»ÒÆÎó²îÖµÔ½Ğ¡Ô½ÈáºÍ¡¢Ô½²»Ò×Òò´ò»¬ÃÍ³å£¬ÖµÔ½´ó¡°¶¤ÔÚÔ­µØ¡±µÄ»ØÎ»Á¦Ô½Ç¿ (m) */
 /* Limit the effect of wheel slip on stationary balance position feedback. */
-static const float stand_position_error_limit_m = 0.35f;//0.05LQR Î»ÖÃ·´À¡µÄ×î´óÎ»ÒÆÎó²îÖµÔ½Ğ¡Ô½ÈáºÍ¡¢Ô½²»Ò×Òò´ò»¬ÃÍ³å£¬ÖµÔ½´ó¡°¶¤ÔÚÔ­µØ¡±µÄ»ØÎ»Á¦Ô½Ç¿
-/* Keep position feedback active while reducing wheel-odometry influence in the fixed-height test. */
-static const float stand_fixed_translation_scale = 1.0f;//¹Ì¶¨ÍÈ¸ßÆ½ºâ²âÊÔÀï³Ì¼ÆÎ»ÖÃ·´À¡µÄÕûÌåËõ·ÅÏµÊı
-/* Reduce fixed-height position return torque after a large displacement. */
-static const float stand_fixed_position_error_limit_m = 0.35f;//Î»ÖÃÎó²îÏŞ·ù£¨µ¥Î»£ºm£©
-
-//¼Ó¼õ³õÊ¼ºóÇıµÄÏµÊı
-static const float stand_fixed_common_leg_wheel_scale = 1.0f;//¶ÔÂÖì±µç»úÁ¦¾ØµÄÔöÒæËõ·ÅÏµÊı,µ÷´ó¿ÉÔöÇ¿³µÉíÇ°Çã/ºóÑöÊ±ÂÖ×ÓµÄ¾ÀÆ«Á¦¶È
-static const float stand_fixed_body_wheel_scale = 1.0f;//1.25»úÌå¸©Ñö½Ç¶ÔÂÖì±µç»úÁ¦¾ØµÄÔöÒæËõ·ÅÏµÊı
-static const float stand_fixed_leg_pitch_rate_damping = 0.0f; /* N m per rad/s, per leg. ¸©Ñö½ÇËÙ¶È×èÄá*/
-
 
 static const float stand_support_hold_body_rate_limit_rad_s = 0.5f;//Ö§³Å±£³Ö½×¶ÎÔÊĞíµÄ»úÌå½ÇËÙ¶ÈÉÏÏŞ
 
@@ -123,18 +123,34 @@ static const float stand_support_hold_body_rate_limit_rad_s = 0.5f;//Ö§³Å±£³Ö½×¶
 static const float stand_rise_height_target_m = 0.020f;//ÆğÁ¢½×¶ÎµÄÄ¿±êÌ§Éı¸ß¶È
 static const float stand_rise_min_lift_m = 0.008f;//ÓĞĞ§Àëµ×/Ì§ÆğµÄ×îĞ¡¸ß¶ÈÃÅ¼÷
 static const float stand_rise_theta_limit_rad = 0.10472f; /* 6 degreesÆğÁ¢¹ı³ÌÔÊĞíµÄ×î´óÍÈ°Ú½ÇÆ«²î */
-static const float stand_rise_theta_rate_rad_s = 0.35f;//ÆğÁ¢¹ı³ÌÔÊĞíµÄ×î´óÍÈ°Ú½ÇËÙ¶È
-static const float stand_rise_extend_rate_mps = 0.015f;//Õı³£ÆğÁ¢Ê±µÄÉìÍÈËÙ¶È
-static const float stand_rise_retract_rate_mps = 0.080f;//×ËÌ¬Æ«Àë»òÒì³£Ê±µÄËõÍÈ»ØÍËËÙ¶È
-static const float stand_rise_ready_time_s = 0.030f;//¸ß¶ÈºÍ×ËÌ¬¶¼´ï±êºóĞèÒªÁ¬Ğø±£³ÖµÄÈ·ÈÏÊ±¼ä£¨30 ms£©£¬Âú×ãºó²ÅÇĞÈëÏÂÒ»Æ½ºâ×´Ì¬
+static const float stand_rise_theta_rate_rad_s = 1.20f;//ÆğÁ¢¹ı³ÌÔÊĞíµÄ×î´óÍÈ°Ú½ÇËÙ¶È
+static const float stand_rise_extend_rate_mps = 0.075f;//Õı³£ÆğÁ¢Ê±µÄÉìÍÈËÙ¶È
+static const float stand_rise_retract_rate_mps = 0.25f;//0.08×ËÌ¬Æ«Àë»òÒì³£Ê±µÄËõÍÈ»ØÍËËÙ¶È
+static const float stand_rise_ready_time_s = 0.020f;//¸ß¶ÈºÍ×ËÌ¬¶¼´ï±êºóĞèÒªÁ¬Ğø±£³ÖµÄÈ·ÈÏÊ±¼ä£¨30 ms£©£¬Âú×ãºó²ÅÇĞÈëÏÂÒ»Æ½ºâ×´Ì¬
+static const float stand_rise_preposition_goal_rad = 0.00f; /* 25 deg */
+static const float stand_rise_preposition_ready_rad = 0.5759587f; /* 30 deg */
+static const float stand_rise_preposition_angle_lead_rad = 0.25f;
+static const float stand_rise_preposition_swing_kp = 25.0f;//15
+/* Start adding support once the feet have swung in far enough to carry load. */
+static const float stand_rise_preposition_load_angle_rad = 1.15f;
+static const float stand_rise_preposition_torque_limit_nm = 34.0f;
+static const uint32_t stand_rise_preposition_timeout_ticks = 15000U;//³¬Ê±
 static const uint32_t stand_rise_phase_timeout_ticks = 4000U;//ÆğÁ¢½×¶Î³¬Ê±¼ÆÊıÉÏÏŞ
+
+volatile float chassis_stand_belly_release_h_m[2] = {0.142f, 0.142f};
+volatile float chassis_stand_hip_height_m[2];
+volatile float chassis_stand_support_est_n[2];
+/* Model-based estimate. Check the threshold against unloaded-wheel measurements. */
+static const float stand_rise_min_support_n = 30.0f;
+static const float stand_belly_clear_margin_m = 0.005f;
+static float stand_rise_clear_height_m[2];
 
 typedef struct
 {
     uint32_t sequence;
     uint32_t tick;
     uint16_t reason_mask;
-    uint8_t request;
+    uint8_t rise_phase;
     uint8_t mode;
     uint8_t entering_balance;
     float body_phi_rad;
@@ -219,8 +235,7 @@ volatile StandBalanceTrace_s chassis_stand_balance_trace;
 static const float stand_wheel_torque_per_count =0.00030064f;// 0.000480637608f;
 
 /* With the robot secured: 1 supports, 2 rises then balances, 4 balances at fixed length. */
-volatile uint8_t chassis_stand_request = STAND_OFF;
-volatile uint8_t chassis_stand_mode = STAND_OFF;
+
 volatile uint8_t chassis_stand_fault = STAND_OK;
 volatile float chassis_stand_support_n = BODY_MASS_FN;
 volatile float chassis_stand_requested_f0[2];
@@ -238,6 +253,31 @@ static float stand_speed_error_used_mps;
 static uint32_t stand_rise_phase_tick;
 static float stand_rise_start_height_m[2];
 static float stand_rise_ready_s;
+static float stand_rise_load_blend;
+static bool stand_rise_from_ground;
+
+enum
+{
+    STAND_SELFON_IDLE,
+    STAND_SELFON_ALIGN,
+    STAND_SELFON_ROLL,
+    STAND_SELFON_RETURN
+};
+
+static const float stand_selfon_entry_phi_rad = 1.2f;
+static const float stand_selfon_return_phi_rad = 0.96f;
+static const float stand_selfon_side_tilt_limit_rad = 0.35f;
+static const float stand_selfon_joint_travel_rad = 1.2f;
+static const float stand_selfon_joint_rate_rad_s = 3.0f;
+static const float stand_selfon_joint_kd = 5.0f;
+static const float stand_selfon_torque_limit_nm = 15.0f;
+static const uint32_t stand_selfon_timeout_ms = 4000U;
+
+static volatile uint8_t chassis_selfon_phase;
+static bool stand_selfon_handoff;
+static uint32_t stand_selfon_start_ms;
+static float stand_selfon_start_pos[4];
+static float stand_selfon_ready_s;
 
 void UpdateLegStatus(void);
 void UpdateBodyStatus(void);
@@ -247,6 +287,7 @@ void BodyMotionObserve(void);
 static void ConsoleNormal(void);
 static void StopStand(uint8_t fault);
 void ChassisReference(void);
+void ChassisSetMode(void);
 
 void chassis_task(void *argument)
 {
@@ -291,6 +332,7 @@ void chassis_task(void *argument)
                 }
             }
         }
+				ChassisSetMode();
         if (g_imu_debug.ready && g_imu_debug.valid_attitude)
         {
             UpdateBodyStatus();
@@ -299,12 +341,14 @@ void chassis_task(void *argument)
             {
                 BodyMotionObserve();
             }
+						
             ConsoleNormal();
         }
         else
         {
             CHASSIS.lqr.wbr_lqr_valid = 0;
-            StopStand(chassis_stand_request != STAND_OFF ? STAND_IMU_INVALID : STAND_OK);
+            StopStand(CHASSIS.mode != CHASSIS_POWERLESS ? STAND_IMU_INVALID : STAND_OK);
+
         }
         ChassisSendCmd();
         FDCAN1_UpdateDebug();
@@ -432,22 +476,14 @@ void UpdateLegStatus(void)
 				CHASSIS.fdb.leg[i].rod.F=F[0];  
 				CHASSIS.fdb.leg[i].rod.Tp=F[1];
 
-				float F0 = F[0];
-        float Tp = F[1];
-				
-		//		float P = F0 * cosf(theta) +( Tp * sinf(theta) / CHASSIS.fdb.leg[i].rod.L0)+CHASSIS.fdb.leg[i].rod.F_spring;
-
-//				
-//        CHASSIS.fdb.leg[i].Fn = P;
-
-//        if (CHASSIS.fdb.leg[i].Fn< TAKE_OFF_FN_THRESHOLD) {
-//            CHASSIS.fdb.leg[i].touch_time = 0;
-//            CHASSIS.fdb.leg[i].take_off_time += CHASSIS.duration;
-//        } 
-//				else {
-//            CHASSIS.fdb.leg[i].touch_time += CHASSIS.duration;
-//            CHASSIS.fdb.leg[i].take_off_time = 0;
-//        }
+        const Leg_t *leg = &CHASSIS.fdb.leg[i];
+        const float length = leg->rod.L0;
+        const float theta = leg->rod.Theta;
+        const float vertical = cosf(theta);
+        chassis_stand_hip_height_m[i] = length * vertical;
+        chassis_stand_support_est_n[i] = length > 0.0f
+            ? (F[0] + leg->rod.F_spring) * vertical + F[1] * sinf(theta) / length
+            : 0.0f;
     }
 	        CHASSIS.fdb.state.theta_l=CHASSIS.fdb.leg[0].rod.Theta;//Ğ´Èë×´Ì¬
 				  CHASSIS.fdb.state.theta_r=CHASSIS.fdb.leg[1].rod.Theta;
@@ -539,7 +575,7 @@ void BodyMotionObserve(void)
 }
 
 //LQR ×¢µ¥Î»£ºm¡¢m/s¡¢rad¡¢rad/s£¿£¿£¿´ıÑéÖ¤
-static void CalcLQR(bool fixed_balance)
+static void CalcLQR()
 {
    const State_t *state = &CHASSIS.fdb.state;
    float x_error[10];
@@ -570,29 +606,19 @@ static void CalcLQR(bool fixed_balance)
     chassis_stand_position_error_m = x_error[0];
     if (isfinite(x_error[0]))
     {  //ÊÇ·ñÎª¹Ì¶¨¸ß¶ÈÄ£Ê½
-        float position_limit = fixed_balance ? stand_fixed_position_error_limit_m
-                                             : stand_position_error_limit_m;
 				//·ÀÖ¹¹ı´ó
-        x_error[0] = fp32_constrain(x_error[0], -position_limit, position_limit);
-    }
-    if (fixed_balance)
-    {
-        x_error[0] *= stand_fixed_translation_scale;//Î»ÒÆÎó²î
-        x_error[1] *= stand_fixed_translation_scale;//ËÙ¶ÈÎó²î
+           x_error[0] = fp32_constrain(x_error[0], -lqr_pos_error_limit_m, lqr_pos_error_limit_m);
     }
     chassis_stand_position_error_used_m = x_error[0];
     stand_speed_error_used_mps = x_error[1];
-	
-	float Ll_lqr = fp32_constrain(CHASSIS.fdb.leg[0].rod.L0, 0.135f, 0.357f);
-  float Lr_lqr = fp32_constrain(CHASSIS.fdb.leg[1].rod.L0, 0.135f, 0.357f);
-	
-    CHASSIS.lqr.wbr_lqr_valid = WbrLqrStep(
-        Ll_lqr, Lr_lqr, x_error, CHASSIS.lqr.wbr_K, CHASSIS.lqr.wbr_u,
-        fixed_balance ? stand_fixed_common_leg_wheel_scale : 1.0f,
-        fixed_balance ? stand_fixed_body_wheel_scale : 1.0f,
-        fixed_balance ? stand_fixed_leg_pitch_rate_damping : 0.0f);
+
+    float Ll = fp32_constrain(CHASSIS.fdb.leg[0].rod.L0, 0.135f, 0.357f);
+  float Lr = fp32_constrain(CHASSIS.fdb.leg[1].rod.L0, 0.135f, 0.357f);
 	
 
+  CHASSIS.lqr.wbr_lqr_valid = WbrLqrStep(Ll, Lr, x_error,
+                                           CHASSIS.lqr.wbr_K, CHASSIS.lqr.wbr_u,
+                                           1.0f, 1.0f, 0.0f);
 }
 
 /**
@@ -626,9 +652,12 @@ static float LimitStandLegForce(float force, float swing, float J[2][2], float j
 
 static void LegTorqueController(float support_force, float joint_torque_limit)
 {
-    bool rising = chassis_stand_mode == STAND_RISING;//support_force¹Ì¶¨Á¦BODY_MASS_FN 
+     const bool rising = CHASSIS.mode == CHASSIS_STAND_UP && chassis_stand_rise_phase != STAND_RISE_HOLD;//support_force¹Ì¶¨Á¦BODY_MASS_FN 
 
-    F_roll = fp32_constrain(PID_calc(&CHASSIS.pid.roll_angle, CHASSIS.fdb.body.pitch, 0.0f),-80.0f, 80.0f);
+    const bool ground_rise = rising && stand_rise_from_ground;
+    const float swing_kp = chassis_stand_rise_phase == STAND_RISE_PREPOSITION? stand_rise_preposition_swing_kp : 10.0f;
+   const bool positioning_legs = chassis_stand_rise_phase == STAND_RISE_PREPOSITION;
+	F_roll = stand_rise_load_blend > 0.0f ? fp32_constrain(PID_calc(&CHASSIS.pid.roll_angle, CHASSIS.fdb.body.pitch, 0.0f), -80.0f, 80.0f) : 0.0f;
     chassis_stand_force_limited_mask = 0U;
 
     for (uint8_t i = 0U; i < 2U; i++)
@@ -643,19 +672,43 @@ static void LegTorqueController(float support_force, float joint_torque_limit)
         CHASSIS.ref.rod_L0[i] = fp32_constrain(CHASSIS.ref.rod_L0[i], MIN_LEG_LENGTH, MAX_LEG_LENGTH);
         l0_err = CHASSIS.ref.rod_L0[i] - leg->rod.L0;//ÍÈ³¤Î»ÖÃÎó²î
         F_pd = fp32_constrain(LEG_KP * l0_err - LEG_KD * leg->rod.dL0, -150.0f, 150.0f);
-        force = stand_support_blend * (support_force + roll_force + F_pd - leg->rod.F_spring);//»ºÆô¶¯
-        if (rising)
+        const float vertical_load = stand_rise_load_blend * (support_force + roll_force);
+        /* Resolve chassis weight along and perpendicular to the virtual leg on the floor rise. */
+   //			const float axial_support = ground_rise ? vertical_load * cosf(leg->rod.Theta) : vertical_load;
+       const float axial_support = ground_rise? (positioning_legs ? 0.5f : 1.0f) * vertical_load * cosf(leg->rod.Theta): vertical_load;
+
+
+			force = stand_support_blend * (axial_support + F_pd - leg->rod.F_spring);
+//        if (rising)
+//        {
+//            const float theta_error = leg->rod.Theta - CHASSIS.ref.rod_Angle[i];
+//					  const float swing_limit = ground_rise ? 12.0f : 3.0f;
+//            support_swing = fp32_constrain(swing_kp * theta_error - leg->rod.dPhi0, -swing_limit, swing_limit);
+//            if (ground_rise)
+//            {
+//                support_swing += vertical_load * leg->rod.L0 * sinf(leg->rod.Theta);
+//            }
+//        }
+       if (rising)
         {
-            support_swing = fp32_constrain(10.0f * (leg->rod.Theta - CHASSIS.ref.rod_Angle[i])
-                                           - leg->rod.dPhi0, -3.0f, 3.0f);
+            const float theta_error = leg->rod.Theta - CHASSIS.ref.rod_Angle[i];
+            const float swing_kd = ground_rise ? 2.5f : 1.0f;
+            float swing_raw = swing_kp * theta_error - swing_kd * leg->rod.dPhi0;
+            if (ground_rise)
+            {
+                swing_raw += vertical_load * leg->rod.L0 * sinf(leg->rod.Theta);
+            }
+            /* ¶Ô×Ü°Ú¾ØÍ³Ò»ÏŞ·ù£¬¶Å¾ø LimitStandLegForce Ï÷¼õÖáÏò»ØÀ­Á¦µ¼ÖÂÌø³µ */
+            const float swing_limit = ground_rise ? 16.0f : 3.0f;
+            support_swing = fp32_constrain(swing_raw, -swing_limit, swing_limit);
         }
         else
         {
             support_swing = fp32_constrain(3.0f * leg->rod.Theta - leg->rod.dPhi0, -1.2f, 1.2f);//Ö§³ÅÄ£Ê½
         }
-        swing = (1.0f - stand_balance_blend) * stand_support_blend * support_swing- stand_balance_blend * CHASSIS.lqr.wbr_u[2U + i];//»ºÆô¶¯
+            swing = (1.0f - stand_balance_blend) * stand_support_blend * support_swing- stand_balance_blend * CHASSIS.lqr.wbr_u[2U + i];//»ºÆô¶¯
 
-        swing_gain = fmaxf(fabsf(leg->J[1][0]), fabsf(leg->J[1][1]));
+           swing_gain = fmaxf(fabsf(leg->J[1][0]), fabsf(leg->J[1][1]));
         if (swing_gain > 1.0e-6f)
         {
             float max_swing = joint_torque_limit / swing_gain;
@@ -674,32 +727,51 @@ static void LegTorqueController(float support_force, float joint_torque_limit)
 
 static void StopStand(uint8_t fault)
 {
-    if (chassis_stand_mode == STAND_BALANCE || chassis_stand_mode == STAND_FIXED_BALANCE)
+    if (CHASSIS.mode == CHASSIS_FREE)
     {
         chassis_stand_balance_trace.exit_fault = fault;
     }
+		
+		if (CHASSIS.mode == CHASSIS_FREE || CHASSIS.mode == CHASSIS_STAND_UP)
+    {
+        stand_powerless_damp_active = true;
+        stand_powerless_damp_start_tick = osKernelGetTickCount();
+    }
+		
     if (fault != STAND_OK)
     {
         chassis_stand_fault = fault;
-        chassis_stand_request = STAND_OFF;
     }
-    chassis_stand_mode = STAND_OFF;
+
+    CHASSIS.mode = CHASSIS_POWERLESS;
     chassis_stand_rise_phase = STAND_RISE_IDLE;
     stand_support_blend = 0.0f;
+    stand_rise_load_blend = 0.0f;
+    stand_rise_from_ground = false;
     stand_balance_blend = 0.0f;
+    stand_rc_start_armed = false;
+    stand_rc_drive_selected = false;
+    stand_rc_drive_armed = false;
+    chassis_selfon_phase = STAND_SELFON_IDLE;
+    stand_selfon_handoff = false;
+    stand_selfon_ready_s = 0.0f;
     chassis_stand_force_limited_mask = 0U;
+    CHASSIS.lqr.wbr_lqr_valid = 0;
     memset(&CHASSIS.cmd, 0, sizeof(CHASSIS.cmd));
-    for (uint8_t i = 0U; i < 2U; i++)
+    memset(CHASSIS.lqr.wbr_u, 0, sizeof(CHASSIS.lqr.wbr_u));
+
+    for (uint8_t i = 0U; i < 2U; ++i)
     {
         chassis_stand_requested_f0[i] = 0.0f;
         CHASSIS.wheel_motor[i].set.tor = 0.0f;
     }
-    for (uint8_t i = 0U; i < 4U; i++)
+    for (uint8_t i = 0U; i < 4U; ++i)
     {
         CHASSIS.joint_motor[i].set.tor = 0.0f;
     }
 }
 
+//	¼ì²é³µÉí¸©Ñö¡¢²àÇã¡¢×óÓÒÍÈ°Ú½Ç¡¢ÍÈ³¤¡¢ÑÅ¿É±ÈÊÇ·ñ½Ó½üÆæÒì£¬ÒÔ¼°·´À¡ÊÇ·ñÓĞĞ§
 static uint16_t StandPoseFaultMask(const StandPoseLimits_s *limits)
 {
     uint16_t mask = 0U;
@@ -737,21 +809,20 @@ static uint16_t StandPoseFaultMask(const StandPoseLimits_s *limits)
     }
     return mask;
 }
-
+//ÅĞ¶Ï³µÉíÇ°ºóºÍ×óÓÒ½ÇËÙ¶ÈÊÇ·ñ¶¼ÔÚ 0.5 rad/s ÒÔÄÚ
 static bool StandSupportHoldRateValid(void)
 {
-    return fabsf(CHASSIS.fdb.body.phi_dot) <= stand_support_hold_body_rate_limit_rad_s &&
-           fabsf(CHASSIS.fdb.body.pitch_dot) <= stand_support_hold_body_rate_limit_rad_s;
+    return fabsf(CHASSIS.fdb.body.phi_dot) <= stand_support_hold_body_rate_limit_rad_s &&fabsf(CHASSIS.fdb.body.pitch_dot) <= stand_support_hold_body_rate_limit_rad_s;
 }
 
-static void CaptureStandPoseFault(uint16_t mask, uint8_t request, bool entering_balance,
-                                  const StandPoseLimits_s *limits)
+//	ÔÚ×ËÌ¬±£»¤´¥·¢Ê±±£´æµ±ÅÄµÄ
+static void CaptureStandPoseFault(uint16_t mask,bool entering_balance,const StandPoseLimits_s *limits)
 {
     volatile StandPoseSnapshot_s *snapshot = &chassis_stand_pose_snapshot;
     snapshot->tick = osKernelGetTickCount();
     snapshot->reason_mask = mask;
-    snapshot->request = request;
-    snapshot->mode = chassis_stand_mode;
+	  snapshot->rise_phase = chassis_stand_rise_phase;
+    snapshot->mode = CHASSIS.mode;
     snapshot->entering_balance = entering_balance;
     snapshot->body_phi_rad = CHASSIS.fdb.body.phi;
     snapshot->body_roll_rad = CHASSIS.fdb.body.pitch;
@@ -768,7 +839,7 @@ static void CaptureStandPoseFault(uint16_t mask, uint8_t request, bool entering_
     snapshot->position_error_used_m = chassis_stand_position_error_used_m;
     snapshot->sequence++;
 }
-
+//	°ÑÁ½²àµ±Ç°Êµ²âÍÈ³¤³­µ½Ä¿±êÍÈ³¤
 static void HoldStandLegLengths(void)
 {
     for (uint8_t i = 0U; i < 2U; ++i)
@@ -776,7 +847,7 @@ static void HoldStandLegLengths(void)
         CHASSIS.ref.rod_L0[i] = CHASSIS.fdb.leg[i].rod.L0;
     }
 }
-
+//	ÆğÁ¢³¬Ê±¡¢ÉĞÎ´ÇĞµ½±£³ÖÊ±£¬±£´æÁ½ÍÈµÄÄ¿±êÓëÊµ²â¡¢ÖáÏòÁ¦¡¢°Ú¾ØºÍËÄ¸ö¹Ø½ÚÁ¦¾Ø¡£
 static void CaptureStandRiseTimeout(uint32_t now)
 {
     volatile StandRiseTimeoutSnapshot_s *snapshot = &chassis_stand_rise_timeout_snapshot;
@@ -808,53 +879,211 @@ static void CaptureStandRiseTimeout(uint32_t now)
     }
     snapshot->sequence++;
 }
-
-static void BeginStandRise(uint32_t now)
+static bool StandStartNeedsPreposition(void)
 {
-    chassis_stand_rise_phase = STAND_RISE_LIFT;
-    chassis_stand_rise_timeout_phase = STAND_RISE_IDLE;
-    stand_rise_phase_tick = now;
-    stand_rise_ready_s = 0.0f;
-    HoldStandLegLengths();
+    bool outside_supported_angle = false;
+    for (uint8_t i = 0U; i < 2U; ++i)
+    {
+        if (!(chassis_stand_hip_height_m[i] <= chassis_stand_belly_release_h_m[i]))
+        {
+            return false;
+        }
+        outside_supported_angle = outside_supported_angle ||
+            fabsf(CHASSIS.fdb.leg[i].rod.Theta) > stand_pose_limits[STAND_POSE_SUPPORTED].leg_theta_rad;
+    }
+    return outside_supported_angle;
+}
+
+static bool BeginStandRise(uint32_t now, bool preposition)
+{
     for (uint8_t i = 0U; i < 2U; ++i)
     {
         const Leg_t *leg = &CHASSIS.fdb.leg[i];
-        stand_rise_start_height_m[i] = leg->rod.L0 * cosf(leg->rod.Theta);
+        const float start_height = chassis_stand_hip_height_m[i];
+        const float belly_release = chassis_stand_belly_release_h_m[i];
+        if (!isfinite(start_height) || !isfinite(belly_release) || belly_release <= 0.0f)
+        {
+            return false;
+        }
+
+        const float clear_height = fmaxf(start_height + stand_rise_min_lift_m,
+                                         belly_release + stand_belly_clear_margin_m);
+        if (clear_height + stand_belly_clear_margin_m > MAX_LEG_LENGTH)
+        {
+            return false;
+        }
+
+        stand_rise_start_height_m[i] = start_height;
+        stand_rise_clear_height_m[i] = clear_height;
         CHASSIS.ref.rod_Angle[i] = leg->rod.Theta;
         chassis_stand_rise_height_gain_m[i] = 0.0f;
     }
+    HoldStandLegLengths();
+    chassis_stand_rise_phase = preposition ? STAND_RISE_PREPOSITION : STAND_RISE_LIFT;
+    stand_rise_load_blend = preposition ? 0.0f : 1.0f;
+    stand_rise_from_ground = preposition;
+    chassis_stand_rise_timeout_phase = STAND_RISE_IDLE;
+    stand_rise_phase_tick = now;
+    stand_rise_ready_s = 0.0f;
     chassis_stand_fault = STAND_OK;
+    return true;
+}
+
+//static void UpdateStandPreposition(uint32_t now, float step_s)
+//{
+//    const float retract_step = stand_rise_retract_rate_mps * step_s;
+//    const float extend_step = stand_rise_extend_rate_mps * step_s;
+//    const float min_length = 0.160;
+//	   bool ready = stand_support_blend >= 1.0f &&
+//                 stand_rise_load_blend >= 1.0f &&
+//                 StandPoseFaultMask(&stand_pose_limits[STAND_POSE_ENTERING]) == 0U;
+//  //  bool ready = StandSupportHoldRateValid();
+
+//    for (uint8_t i = 0U; i < 2U; ++i)
+//    {
+//        const Leg_t *leg = &CHASSIS.fdb.leg[i];
+//        const float theta = leg->rod.Theta;
+//        const float angle_ref = CHASSIS.ref.rod_Angle[i];
+//    //    const float projection = cosf(theta);
+//     //   const float height_length = stand_rise_start_height_m[i] / projection;
+//     //   const float length_target = fp32_constrain(height_length, min_length, MAX_LEG_LENGTH);   
+//			/* Follow the measured swing so the leg does not retract before the foot moves. */
+//      //  CHASSIS.ref.rod_L0[i] += fp32_constrain(length_target - CHASSIS.ref.rod_L0[i],-retract_step, extend_step);
+//const float projection = fmaxf(cosf(theta), 0.20f);
+//        const float ref_projection = fmaxf(cosf(angle_ref), 0.25f);
+//        const float height_length = stand_rise_start_height_m[i] / ref_projection;
+//        const float length_target = fp32_constrain(height_length, min_length, MAX_LEG_LENGTH);
+//        CHASSIS.ref.rod_L0[i] += fp32_constrain(length_target - CHASSIS.ref.rod_L0[i],
+//                                                -retract_step, extend_step);
+//			
+//        float angle_rate = stand_rise_theta_rate_rad_s;
+//        if (height_length > min_length)
+//        {
+//            /* d(height / cos(theta))/d(theta) sets the retraction needed for a swing. */
+//            const float length_slope = fabsf(length_target * sinf(theta) / projection);
+//            if (length_slope * angle_rate > stand_rise_retract_rate_mps)
+//            {
+//                angle_rate = stand_rise_retract_rate_mps / length_slope;
+//            }
+//        }
+
+//        const float goal = fp32_constrain(angle_ref, -stand_rise_preposition_goal_rad,
+//                                           stand_rise_preposition_goal_rad);
+//        const float angle_step = angle_rate * step_s;
+//        const float requested_step = fp32_constrain(goal - angle_ref, -angle_step, angle_step);
+//        const float lead = angle_ref - theta;
+//        const float min_step = fminf(0.0f, -stand_rise_preposition_angle_lead_rad - lead);
+//        const float max_step = fmaxf(0.0f, stand_rise_preposition_angle_lead_rad - lead);
+//        CHASSIS.ref.rod_Angle[i] += fp32_constrain(requested_step, min_step, max_step);
+
+//        ready = ready && fabsf(CHASSIS.ref.rod_Angle[i]) <= stand_rise_preposition_ready_rad &&
+//                         fabsf(theta) <= stand_rise_preposition_ready_rad;
+//        chassis_stand_rise_height_gain_m[i] = chassis_stand_hip_height_m[i] - stand_rise_start_height_m[i];
+//    }
+
+//    stand_rise_ready_s = ready ? stand_rise_ready_s + step_s : 0.0f;
+//    if (stand_rise_ready_s >= stand_rise_ready_time_s)
+//    {
+//        chassis_stand_rise_phase = STAND_RISE_LIFT;
+//        stand_rise_phase_tick = now;
+//        stand_rise_ready_s = 0.0f;
+//    }
+//}
+static bool UpdateStandPreposition(uint32_t now, float step_s)
+{
+    (void)now;
+    const float retract_step = stand_rise_retract_rate_mps * step_s;
+    const float extend_step = stand_rise_extend_rate_mps * step_s;
+    const float min_length = 0.160f;
+    /* Ö»ÒªÖ§³ÅĞ±ÆÂÍê³É¡¢ÒÑ¿ªÊ¼¼ÓÔØÇÒ×ËÌ¬½øÈë LQR ¿É½Ó¹Ü´°£¬Á¢¿Ì×¼±¸½»½Ó */
+    bool ready = stand_support_blend >= 1.0f &&
+                 stand_rise_load_blend >= 0.30f &&
+                 StandPoseFaultMask(&stand_pose_limits[STAND_POSE_ENTERING]) == 0U;
+
+    for (uint8_t i = 0U; i < 2U; ++i)
+    {
+        const Leg_t *leg = &CHASSIS.fdb.leg[i];
+        const float theta = leg->rod.Theta;
+        const float angle_ref = CHASSIS.ref.rod_Angle[i];
+        const float projection = fmaxf(cosf(theta), 0.20f);
+        const float ref_projection = fmaxf(cosf(angle_ref), 0.25f);
+        const float height_length = stand_rise_start_height_m[i] / ref_projection;
+        const float length_target = fp32_constrain(height_length, min_length, MAX_LEG_LENGTH);
+        CHASSIS.ref.rod_L0[i] += fp32_constrain(length_target - CHASSIS.ref.rod_L0[i],
+                                                -retract_step, extend_step);
+
+        float angle_rate = stand_rise_theta_rate_rad_s;
+        if (height_length > min_length)
+        {
+            const float length_slope = fabsf(length_target * sinf(theta) / projection);
+            if (length_slope * angle_rate > stand_rise_retract_rate_mps)
+            {
+                angle_rate = stand_rise_retract_rate_mps / length_slope;
+            }
+        }
+
+        /* ÏŞÖÆÄ¿±ê°Ú½Ç²»³¬¹ı body.phi£¨¼´ Phi0 ²»³¬¹ı 90¡ã£©£¬±ÜÃâÔ½¹ı´¹Ö±Î»°Ñ³µÍ·°´½øµØÃæ */
+        const float body_phi_guard = fp32_constrain(CHASSIS.fdb.body.phi, -0.50f, 0.50f);
+        const float goal = (theta >= 0.0f) ? fmaxf(0.0f, body_phi_guard)
+                                           : fminf(0.0f, body_phi_guard);
+
+        const float angle_step = angle_rate * step_s;
+        const float requested_step = fp32_constrain(goal - angle_ref, -angle_step, angle_step);
+        const float lead = angle_ref - theta;
+        const float min_step = fminf(0.0f, -stand_rise_preposition_angle_lead_rad - lead);
+        const float max_step = fmaxf(0.0f, stand_rise_preposition_angle_lead_rad - lead);
+        CHASSIS.ref.rod_Angle[i] += fp32_constrain(requested_step, min_step, max_step);
+
+        ready = ready && chassis_stand_hip_height_m[i] >= chassis_stand_belly_release_h_m[i];
+        chassis_stand_rise_height_gain_m[i] = chassis_stand_hip_height_m[i] - stand_rise_start_height_m[i];
+    }
+
+    stand_rise_ready_s = ready ? stand_rise_ready_s + step_s : 0.0f;
+    return stand_rise_ready_s >= stand_rise_ready_time_s;
 }
 
 static bool UpdateStandRise(uint32_t now)
 {
     const float step_s = fp32_constrain(dt_s, 0.0f, 0.005f);
+    if (chassis_stand_rise_phase == STAND_RISE_PREPOSITION)
+    {
+//        UpdateStandPreposition(now, step_s);
+//        return false;
+			return UpdateStandPreposition(now, step_s);
+    }
+
     const float theta_step = stand_rise_theta_rate_rad_s * step_s;
     const bool recentering = chassis_stand_rise_phase == STAND_RISE_RECENTER;
     float projection[2];
-    bool lifted = stand_support_blend >= 1.0f;
+    bool lifted = stand_support_blend >= 1.0f && stand_rise_load_blend >= 1.0f;
     bool legs_upright = true;
+    bool both_wheels_loaded = true;
 
     for (uint8_t i = 0U; i < 2U; ++i)
     {
         const Leg_t *leg = &CHASSIS.fdb.leg[i];
         projection[i] = cosf(leg->rod.Theta);
-        float lift = leg->rod.L0 * projection[i] - stand_rise_start_height_m[i];
-        chassis_stand_rise_height_gain_m[i] = lift;
-        lifted = lifted && lift >= stand_rise_min_lift_m;
+        const float actual_height = leg->rod.L0 * projection[i];
+        chassis_stand_rise_height_gain_m[i] = actual_height - stand_rise_start_height_m[i];
+        lifted = lifted && actual_height >= stand_rise_clear_height_m[i];
+        const float support = chassis_stand_support_est_n[i];
+        both_wheels_loaded = both_wheels_loaded && isfinite(support) &&
+                             support >= stand_rise_min_support_n;
         legs_upright = legs_upright && fabsf(leg->rod.Theta) <= stand_rise_theta_limit_rad;
     }
 
     for (uint8_t i = 0U; i < 2U; ++i)
     {
-        const float height_target = stand_rise_start_height_m[i] + stand_rise_height_target_m;
+        const float height_target = fmaxf(
+            stand_rise_start_height_m[i] + stand_rise_height_target_m,
+            stand_rise_clear_height_m[i] + stand_belly_clear_margin_m);
         float length_target = height_target / projection[i];
         if (recentering && lifted)
         {
             CHASSIS.ref.rod_Angle[i] -= fp32_constrain(CHASSIS.ref.rod_Angle[i],
                                                       -theta_step, theta_step);
             /* Shorten with the planned angle, preserving clearance at the measured angle. */
-            float min_length = (stand_rise_start_height_m[i] + stand_rise_min_lift_m) / projection[i];
+            const float min_length = stand_rise_clear_height_m[i] / projection[i];
             length_target = fmaxf(height_target / cosf(CHASSIS.ref.rod_Angle[i]), min_length);
         }
         length_target = fp32_constrain(length_target, MIN_LEG_LENGTH, MAX_LEG_LENGTH);
@@ -866,7 +1095,7 @@ static bool UpdateStandRise(uint32_t now)
     bool ready = lifted;
     if (recentering)
     {
-        ready = ready && legs_upright &&
+        ready = ready && legs_upright && both_wheels_loaded && StandSupportHoldRateValid() &&
                 StandPoseFaultMask(&stand_pose_limits[STAND_POSE_ENTERING]) == 0U;
     }
     stand_rise_ready_s = ready ? stand_rise_ready_s + step_s : 0.0f;
@@ -884,147 +1113,251 @@ static bool UpdateStandRise(uint32_t now)
     stand_rise_ready_s = 0.0f;
     return false;
 }
-
-static void ConsoleNormal(void)
+	//ÆğÁ¢³¬Ê±£¬»òÆ½ºâÊ±Ö»ÓĞÍÈ½Ç³¬ÏŞÇÒÂú×ã±£³ÖÌõ¼ş£¬¾ÍËø×¡µ±Ç°ÍÈ³¤£¬½øÈë STAND_RISE_HOLD
+static void HoldStandAfterFault(uint8_t fault)
 {
-    uint8_t request = chassis_stand_request;
-    bool fixed_balance = request == STAND_FIXED_BALANCE;
-    bool holding_support = fixed_balance && chassis_stand_mode == STAND_FIXED_SUPPORT_HOLD;
-    uint8_t next_mode = holding_support ? STAND_FIXED_SUPPORT_HOLD : request;
-    float support_force = chassis_stand_support_n;
-    bool balance_requested = request == STAND_BALANCE || fixed_balance;
-    bool entering_balance = balance_requested && !holding_support && chassis_stand_mode != request;
-    /* The fixed-height test and its support fallback use the rated joint torque. */
-    float joint_torque_limit = fixed_balance ? fminf(MAX_JOINT_TOR, 34.0f) : MAX_JOINT_TOR;
-    uint8_t pose_phase = STAND_POSE_RUNNING;
-    const StandPoseLimits_s *pose_limits;
-    uint16_t pose_fault;
-
-    CalcLQR(fixed_balance);
-    if (request == STAND_OFF)
+    if (CHASSIS.mode == CHASSIS_FREE)
     {
-        StopStand(STAND_OK);
-        return;
+        chassis_stand_balance_trace.exit_fault = fault;
     }
-    if ((request != STAND_SUPPORT && !balance_requested) ||
-        !isfinite(support_force) || support_force < 0.0f)
-    {
-        StopStand(STAND_INVALID_REQUEST);
-        return;
-    }
-    if (g_chassis_debug.enabled_mask != 0x0FU ||
-        (balance_requested &&
-         (CHASSIS.wheel_motor[0].offline || CHASSIS.wheel_motor[1].offline)))
+    HoldStandLegLengths();
+    chassis_stand_fault = fault;
+    chassis_stand_rise_phase = STAND_RISE_HOLD;
+    CHASSIS.mode = CHASSIS_STAND_UP;
+    stand_rc_drive_armed = false;
+}
+static void UpdateStandSelfOn(void)
+{
+    const uint32_t now = HAL_GetTick();
+    const float phi = fabsf(CHASSIS.fdb.body.phi);
+    if (g_chassis_debug.enabled_mask != 0x0FU)
     {
         StopStand(STAND_MOTOR_OFFLINE);
         return;
     }
-    if (!CHASSIS.lqr.wbr_lqr_valid)
+
+    /* The field controller's sequence is for a fore/aft tip. */
+    if (!isfinite(phi) || !(fabsf(CHASSIS.fdb.body.pitch) <= stand_selfon_side_tilt_limit_rad))
     {
-        StopStand(STAND_LQR_INVALID);
+        StopStand(STAND_SELFON_POSE_INVALID);
         return;
     }
-		///////////////
-    if (fixed_balance && entering_balance)
+
+    if (chassis_selfon_phase == STAND_SELFON_IDLE)
     {
-        if (chassis_stand_mode != STAND_SUPPORT || stand_support_blend < 1.0f)
+        if (phi < stand_selfon_entry_phi_rad)
         {
-            StopStand(STAND_FIXED_NOT_READY);
+            StopStand(STAND_SELFON_POSE_INVALID);
             return;
         }
-        pose_phase = STAND_POSE_FIXED_ENTRY;
+        for (uint8_t i = 0U; i < 4U; ++i)
+        {
+            stand_selfon_start_pos[i] = CHASSIS.joint_motor[i].fdb.pos;
+        }
+        stand_selfon_start_ms = now;
+        chassis_stand_fault = STAND_OK;
+        chassis_selfon_phase = STAND_SELFON_ALIGN;
     }
-    else if (request == STAND_SUPPORT || entering_balance || holding_support)
+
+    if ((uint32_t)(now - stand_selfon_start_ms) >= stand_selfon_timeout_ms)
     {
-        pose_phase = STAND_POSE_SUPPORTED;
+        StopStand(STAND_SELFON_TIMEOUT);
+        return;
     }
-    pose_limits = &stand_pose_limits[pose_phase];
-    pose_fault = StandPoseFaultMask(pose_limits);
-    if (holding_support && !StandSupportHoldRateValid())
+
+    for (uint8_t i = 0U; i < 4U; ++i)
+    {
+        const Motor_s *motor = &CHASSIS.joint_motor[i];
+        if (!(fabsf(motor->fdb.pos - stand_selfon_start_pos[i]) <= stand_selfon_joint_travel_rad) ||
+            !(fabsf(motor->fdb.vel) <= 2.0f * stand_selfon_joint_rate_rad_s))
+        {
+            StopStand(STAND_SELFON_JOINT_LIMIT);
+            return;
+        }
+        CHASSIS.joint_motor[i].set.tor = 0.0f;
+    }
+
+    for (uint8_t i = 0U; i < 2U; ++i)
+    {
+        const Leg_t *leg = &CHASSIS.fdb.leg[i];
+        if (!isfinite(leg->rod.Phi0) || !(leg->rod.L0 >= MIN_LEG_LENGTH &&
+                                         leg->rod.L0 <= MAX_LEG_LENGTH))
+        {
+            StopStand(STAND_SELFON_POSE_INVALID);
+            return;
+        }
+    }
+
+    if (StandPoseFaultMask(&stand_pose_limits[STAND_POSE_SUPPORTED]) == 0U)
+    {
+        const bool ready = !CHASSIS.wheel_motor[0].offline && !CHASSIS.wheel_motor[1].offline &&
+                           StandSupportHoldRateValid();
+        stand_selfon_ready_s = ready ? stand_selfon_ready_s + fp32_constrain(dt_s, 0.0f, 0.005f)
+                                    : 0.0f;
+        if (stand_selfon_ready_s >= stand_rise_ready_time_s)
+        {
+            chassis_selfon_phase = STAND_SELFON_IDLE;
+            stand_selfon_handoff = true;
+            CHASSIS.mode = CHASSIS_STAND_UP;
+        }
+        return;
+    }
+    stand_selfon_ready_s = 0.0f;
+
+    if (phi <= stand_selfon_return_phi_rad)
+    {
+        chassis_selfon_phase = STAND_SELFON_RETURN;
+    }
+    else if (chassis_selfon_phase == STAND_SELFON_RETURN && phi >= stand_selfon_entry_phi_rad)
+    {
+        StopStand(STAND_SELFON_POSE_INVALID);
+        return;
+    }
+
+    const float leg_angle_diff = CHASSIS.fdb.leg[0].rod.Phi0 - CHASSIS.fdb.leg[1].rod.Phi0;
+    if (chassis_selfon_phase == STAND_SELFON_ALIGN && fabsf(theta_format(leg_angle_diff)) < 0.1f)
+    {
+        chassis_selfon_phase = STAND_SELFON_ROLL;
+    }
+
+    /* Port the field order to FD: left ID3/4 first, then right ID1/2. */
+    const float left_rate = chassis_selfon_phase == STAND_SELFON_RETURN
+                          ? -stand_selfon_joint_rate_rad_s : stand_selfon_joint_rate_rad_s;
+    const float right_rate = chassis_selfon_phase == STAND_SELFON_ALIGN ? 0.0f : -left_rate;
+    for (uint8_t i = 0U; i < 4U; ++i)
+    {
+        Motor_s *motor = &CHASSIS.joint_motor[i];
+        const float rate = i < 2U ? right_rate : left_rate;
+        const float torque = stand_selfon_joint_kd * (rate - motor->fdb.vel);
+        motor->set.tor = fp32_constrain(torque, -stand_selfon_torque_limit_nm,
+                                      stand_selfon_torque_limit_nm);
+    }
+}
+
+//	¿ØÖÆÁ÷³ÌµÄ×Üµ÷¶È
+static void ConsoleNormal(void)
+{
+       
+    const bool rising = CHASSIS.mode == CHASSIS_STAND_UP;
+    const bool holding = rising && chassis_stand_rise_phase == STAND_RISE_HOLD;
+    const float support_force = chassis_stand_support_n;
+   
+	    switch (CHASSIS.mode)
+    {
+        case CHASSIS_POWERLESS:
+            return;
+        case CHASSIS_selfon:
+            UpdateStandSelfOn();
+            return;
+
+        case CHASSIS_STAND_UP:
+        case CHASSIS_FREE:
+            break;
+
+        default:
+            StopStand(STAND_INVALID_REQUEST);
+            return;
+    }
+ if (!isfinite(support_force) || support_force < 0.0f)
+    {
+        StopStand(STAND_INVALID_REQUEST);
+        return;
+    }
+    if (g_chassis_debug.enabled_mask != 0x0FU ||(!holding && (CHASSIS.wheel_motor[0].offline ||CHASSIS.wheel_motor[1].offline)))
+    {
+        StopStand(STAND_MOTOR_OFFLINE);
+        return;
+    }
+    const bool preposition = rising && (chassis_stand_rise_phase == STAND_RISE_PREPOSITION ||
+        (chassis_stand_rise_phase == STAND_RISE_IDLE && StandStartNeedsPreposition()));
+    const StandPoseLimits_s *limits = preposition ? &stand_pose_limits[STAND_POSE_GROUND] :
+        &stand_pose_limits[rising ? STAND_POSE_SUPPORTED : STAND_POSE_RUNNING];
+  uint16_t pose_fault = StandPoseFaultMask(limits);
+    if (holding && !StandSupportHoldRateValid())
     {
         pose_fault |= STAND_POSE_HOLD_BODY_RATE;
     }
     if (pose_fault != 0U)
     {
-        const uint16_t leg_angle_mask = STAND_POSE_LEFT_ANGLE | (STAND_POSE_LEFT_ANGLE << 1U);
-        CaptureStandPoseFault(pose_fault, request, entering_balance, pose_limits);
-        if (!fixed_balance || chassis_stand_mode != STAND_FIXED_BALANCE ||
-            (pose_fault & ~leg_angle_mask) != 0U ||
+        const uint16_t leg_angle_mask = STAND_POSE_LEFT_ANGLE |
+                                       (STAND_POSE_LEFT_ANGLE << 1U);
+        CaptureStandPoseFault(pose_fault, rising && !holding, limits);
+        if (rising || (pose_fault & ~leg_angle_mask) != 0U ||
             StandPoseFaultMask(&stand_pose_limits[STAND_POSE_SUPPORTED]) != 0U ||
             !StandSupportHoldRateValid())
         {
             StopStand(STAND_POSE_OUT_OF_RANGE);
             return;
         }
-
-        /* Only a slow leg-angle excursion can fall back to wheel-free leg support. */
-        HoldStandLegLengths();
-        chassis_stand_fault = STAND_POSE_OUT_OF_RANGE;
-        chassis_stand_balance_trace.exit_fault = STAND_POSE_OUT_OF_RANGE;
-        next_mode = STAND_FIXED_SUPPORT_HOLD;
+        HoldStandAfterFault(STAND_POSE_OUT_OF_RANGE);
     }
 
-    if (chassis_stand_mode == STAND_OFF)
+    stand_support_blend = fminf(1.0f, stand_support_blend + 0.001f);
+   if (CHASSIS.mode == CHASSIS_STAND_UP &&chassis_stand_rise_phase != STAND_RISE_HOLD)
     {
-        HoldStandLegLengths();
-        PID_clear(&CHASSIS.pid.roll_angle);
-        chassis_stand_fault = STAND_OK;
-    }
-    if (fixed_balance && entering_balance)
-    {
-        HoldStandLegLengths();
-			  stand_rc_drive_armed = false;
-        chassis_stand_fault = STAND_OK;
-    }
-    else if (entering_balance)
-    {
-        uint32_t now = osKernelGetTickCount();
-        if (chassis_stand_mode != STAND_RISING)
+        const uint32_t now = osKernelGetTickCount();
+        if (chassis_stand_rise_phase == STAND_RISE_IDLE)
         {
-            BeginStandRise(now);
-        }
-        if (!UpdateStandRise(now))
-        {
-            next_mode = STAND_RISING;
-            if ((uint32_t)(now - stand_rise_phase_tick) >= stand_rise_phase_timeout_ticks)
+            PID_clear(&CHASSIS.pid.roll_angle);
+            if (!BeginStandRise(now, preposition))
             {
-                CaptureStandRiseTimeout(now);
-                HoldStandLegLengths();
-                chassis_stand_rise_timeout_phase = chassis_stand_rise_phase;
-                chassis_stand_rise_phase = STAND_RISE_IDLE;
-                chassis_stand_request = STAND_SUPPORT;
-                chassis_stand_fault = STAND_RISE_TIMEOUT;
-                next_mode = STAND_SUPPORT;
+                StopStand(STAND_RISE_CLEARANCE_INVALID);
+                return;
             }
         }
-    }
-    else if (chassis_stand_mode == STAND_RISING)
-    {
-        HoldStandLegLengths();
-        chassis_stand_rise_phase = STAND_RISE_IDLE;
-    }
 
-    if (entering_balance && next_mode == request)
-    {
-        chassis_stand_rise_phase = STAND_RISE_IDLE;
-        memset(CHASSIS.lqr.wbr_xref, 0, sizeof(CHASSIS.lqr.wbr_xref));
-        CHASSIS.lqr.wbr_xref[0] = CHASSIS.fdb.state.s;
-        CHASSIS.lqr.wbr_xref[2] = CHASSIS.fdb.state.yaw;
-        CalcLQR(fixed_balance);
+  if (UpdateStandRise(now))
+        {
+            chassis_stand_rise_phase = STAND_RISE_IDLE;
+            memset(CHASSIS.lqr.wbr_xref, 0, sizeof(CHASSIS.lqr.wbr_xref));
+            CHASSIS.lqr.wbr_xref[0] = CHASSIS.fdb.state.s;
+            CHASSIS.lqr.wbr_xref[2] = CHASSIS.fdb.state.yaw;
+            stand_rc_drive_armed = false;
+					  stand_selfon_handoff = false;
+            CHASSIS.mode = CHASSIS_FREE;
+        }
+        else if ((uint32_t)(now - stand_rise_phase_tick) >=
+                 (preposition ? stand_rise_preposition_timeout_ticks : stand_rise_phase_timeout_ticks))
+        {
+            CaptureStandRiseTimeout(now);
+            chassis_stand_rise_timeout_phase = chassis_stand_rise_phase;
+            if (preposition)
+            {
+                StopStand(STAND_RISE_TIMEOUT);
+                return;
+            }
+            HoldStandAfterFault(STAND_RISE_TIMEOUT);
+        }
     }
-
-    stand_support_blend = fminf(1.0f, stand_support_blend + 0.001f);//ÈíÆô¶¯Ğ±ÆÂ
-    stand_balance_blend = (next_mode == STAND_BALANCE || next_mode == STAND_FIXED_BALANCE) ? fminf(1.0f, stand_balance_blend + 0.01f) : 0.0f;//0.002
-    chassis_stand_mode = next_mode;
-		/* ½öÔÚÖ§³ÅÈíÆô¶¯Íê³Éºó£¬ÔÊĞíÖ§³ÅÌ¬ÓëÆ½ºâÌ¬Í¨¹ıÒ£¿ØÆ÷ ch4 µ÷½ÚÍÈ³¤ */
-    if (stand_support_blend >= 1.0f &&
-        (next_mode == STAND_SUPPORT ||
-         next_mode == STAND_BALANCE ||
-         next_mode == STAND_FIXED_BALANCE))
+  if (CHASSIS.mode == CHASSIS_FREE)
     {
         ChassisReference();
+        CalcLQR();
+        if (!CHASSIS.lqr.wbr_lqr_valid)
+        {
+            StopStand(STAND_LQR_INVALID);
+            return;
+        }
+        stand_balance_blend = fminf(1.0f, stand_balance_blend + 0.02f);
     }
-		////////////////
+    else
+    {
+        stand_balance_blend = 0.0f;
+        CHASSIS.lqr.wbr_lqr_valid = 0;
+        memset(CHASSIS.lqr.wbr_u, 0, sizeof(CHASSIS.lqr.wbr_u));
+    }
+
+    const bool positioning_legs = chassis_stand_rise_phase == STAND_RISE_PREPOSITION;
+if (!positioning_legs ||stand_rise_load_blend > 0.0f ||
+        (fabsf(CHASSIS.fdb.leg[0].rod.Theta) <= stand_rise_preposition_load_angle_rad &&
+         fabsf(CHASSIS.fdb.leg[1].rod.Theta) <= stand_rise_preposition_load_angle_rad &&
+         CHASSIS.fdb.leg[0].rod.L0 <= 0.195f &&
+         CHASSIS.fdb.leg[1].rod.L0 <= 0.195f))
+    {
+        stand_rise_load_blend = fminf(1.0f, stand_rise_load_blend + 0.002f);
+    }
+    const float joint_torque_limit = fminf(MAX_JOINT_TOR,
+        positioning_legs ? stand_rise_preposition_torque_limit_nm : 34.0f);
     LegTorqueController(support_force, joint_torque_limit);
 
     CHASSIS.joint_motor[3].set.tor = fp32_constrain(CHASSIS.cmd.leg[0].joint.T[0] * J1_DIRECTION,-joint_torque_limit, joint_torque_limit);
@@ -1037,6 +1370,39 @@ static void ConsoleNormal(void)
 
 void SendJointMotorCmd(void)
 {
+	   if (CHASSIS.mode != CHASSIS_STAND_UP && CHASSIS.mode != CHASSIS_FREE && CHASSIS.mode != CHASSIS_selfon)
+    {
+//        for (uint8_t i = 0U; i < 4U; ++i)
+//        {
+//            CHASSIS.joint_motor[i].set.tor = 0.0f;
+//        }
+			const uint32_t now = osKernelGetTickCount();
+      const bool damp = stand_powerless_damp_active &&(uint32_t)(now - stand_powerless_damp_start_tick) < stand_powerless_damp_ms;
+        if (!damp)
+        {
+            stand_powerless_damp_active = false;
+        }
+
+        for (uint8_t i = 0U; i < 4U; ++i)
+        {
+            Motor_s *motor = &CHASSIS.joint_motor[i];
+            if (damp && !motor->offline && motor->fdb.state == 1U && isfinite(motor->fdb.vel) && fabsf(motor->fdb.vel) > 0.05f)
+            {
+                float tor = -stand_powerless_damp_kd * motor->fdb.vel;
+                motor->set.tor = fp32_constrain(tor, -stand_powerless_damp_tor_limit_nm,
+                                                stand_powerless_damp_tor_limit_nm);
+            }
+            else
+            {
+                motor->set.tor = 0.0f;
+            }
+        }
+    }
+    else
+    {
+        stand_powerless_damp_active = false;
+    }
+ 
     DmMitCtrlTorque(&CHASSIS.joint_motor[0]);
     DmMitCtrlTorque(&CHASSIS.joint_motor[1]);
     DmMitCtrlTorque(&CHASSIS.joint_motor[2]);
@@ -1048,8 +1414,7 @@ static int16_t StandWheelCurrent(const Motor_s *motor, float current_count_limit
 {
     const float derate_speed_mps = 1.2f;//0.35
     const float cutoff_speed_mps = 2.0f;//0.65
-    float current = fp32_constrain(motor->set.tor / stand_wheel_torque_per_count,
-                                   -current_count_limit, current_count_limit);
+    float current = fp32_constrain(motor->set.tor / stand_wheel_torque_per_count, -current_count_limit, current_count_limit);
     float rim_speed = WHEEL_RADIUS * motor->fdb.vel / motor->reduction_ratio;
 
     if (!isfinite(current) || !isfinite(rim_speed))
@@ -1068,7 +1433,7 @@ static int16_t StandWheelCurrent(const Motor_s *motor, float current_count_limit
 
     return (int16_t)current;
 }
-
+//	°Ñµ±Ç°Ò»ÅÄµÄÍÈ½Ç¡¢ÂÖËÙ¡¢Á¦¾ØÇëÇó¡¢µçÁ÷·´À¡ºÍ LQR ·ÖÏîÕûÀí³ÉÒ»¸öµ÷ÊÔÑù±¾¡£
 static void SampleStandBalance(StandBalanceSample_s *sample, uint32_t now, float current_limit)
 {
     sample->tick = now;
@@ -1106,15 +1471,15 @@ static void SampleStandBalance(StandBalanceSample_s *sample, uint32_t now, float
         }
     }
 }
-
+//	½øÈë CHASSIS_FREE ºó¸üĞÂ recent£¬²¢Ëø´æ¸Õ½Ó¹ÜµÄ entry¡¢µÚÒ»´ÎË«ÂÖºóÇıºÍµÚÒ»´Î´¥¼°ÂÖ¶ËµçÁ÷ÉÏÏŞµÄÑù±¾¡£
 static void UpdateStandBalanceTrace(float current_limit)
 {
-    static uint8_t previous_mode = STAND_OFF;
+    static ChassisMode_e previous_mode = CHASSIS_POWERLESS;
     volatile StandBalanceTrace_s *trace = &chassis_stand_balance_trace;
-    uint8_t mode = chassis_stand_mode;
+    const ChassisMode_e mode = CHASSIS.mode;
     bool entering = mode != previous_mode;
     previous_mode = mode;
-    if (mode != STAND_BALANCE && mode != STAND_FIXED_BALANCE)
+    if (mode != CHASSIS_FREE)
     {
         return;
     }
@@ -1135,13 +1500,6 @@ static void UpdateStandBalanceTrace(float current_limit)
     uint32_t now = osKernelGetTickCount();
     bool first_backward = backward && (entering || trace->backward_valid == 0U);
     bool first_limit = limited != 0U && (entering || trace->current_limit_mask == 0U);
-    /* Keep the last dispatched fixed-height command and its feedback before exit. */
-    if (mode != STAND_FIXED_BALANCE && !entering && !first_backward && !first_limit &&
-        (uint32_t)(now - trace->recent.tick) < 10U)
-    {
-        return;
-    }
-
     StandBalanceSample_s sample;
     SampleStandBalance(&sample, now, current_limit);
     trace->recent = sample;
@@ -1165,39 +1523,18 @@ static void UpdateStandBalanceTrace(float current_limit)
         trace->current_limit_mask = limited;
     }
 }
+
 volatile uint8_t chassis_wheel_test_en = 0U;             /* ÉèÎª 1 ¿ªÆôÂÖì±µ¥¶À²âÊÔ£¨½ö STAND_OFF ÉúĞ§£© */
 volatile float chassis_wheel_test_tor[2] = {0.27f, 0.72f};
 void SendWheelMotorCmd(void)
 {
-    /* Ramp the actual CAN current ceiling, even if the LQR request is already large. */
     const float current_count_limit = stand_balance_blend * 14000.0f;
     int16_t right_current = 0;
     int16_t left_current = 0;
 
     chassis_stand_wheel_speed_limited_mask = 0U;
-    const bool wheel_test_allowed = chassis_stand_request == STAND_OFF &&
-                                    chassis_stand_mode == STAND_OFF &&
-                                    chassis_stand_fault == STAND_OK &&
-                                    !CHASSIS.wheel_motor[0].offline &&
-                                    !CHASSIS.wheel_motor[1].offline;
-    if (!wheel_test_allowed)
-    {
-        chassis_wheel_test_en = 0U;
-    }
-    if (wheel_test_allowed && chassis_wheel_test_en == 1U)
-    {
-        const float test_tor_limit = 0.8f; /* N m per wheel in standby. */
-        const float test_curr_limit = 2000.0f; /* µ¥ÂÖ²âÊÔµçÁ÷ÉÏÏŞ 2000 counts */
-        float left_tor  = fp32_constrain(chassis_wheel_test_tor[0], -test_tor_limit, test_tor_limit);
-        float right_tor = fp32_constrain(chassis_wheel_test_tor[1], -test_tor_limit, test_tor_limit);
-
-        CHASSIS.wheel_motor[1].set.tor = left_tor * W1_DIRECTION;
-        CHASSIS.wheel_motor[0].set.tor = right_tor * W0_DIRECTION;
-        left_current  = StandWheelCurrent(&CHASSIS.wheel_motor[1], test_curr_limit, 1U << 0);
-        right_current = StandWheelCurrent(&CHASSIS.wheel_motor[0], test_curr_limit, 1U << 1);
-    }
-    else if (g_imu_debug.ready && g_imu_debug.valid_attitude &&
-             CHASSIS.lqr.wbr_lqr_valid)
+    if (CHASSIS.mode == CHASSIS_FREE && g_imu_debug.ready &&
+        g_imu_debug.valid_attitude && CHASSIS.lqr.wbr_lqr_valid)
     {
         right_current = StandWheelCurrent(&CHASSIS.wheel_motor[0], current_count_limit, 1U << 1);
         left_current = StandWheelCurrent(&CHASSIS.wheel_motor[1], current_count_limit, 1U << 0);
@@ -1231,45 +1568,63 @@ static float StandRcAxis(int16_t raw)
 }
 
 
+//Ä£Ê½Ñ¡Ôñ
+void ChassisSetMode(void)
+{
+    const volatile RC_ctrl_t *rc = CHASSIS.rc;
+    const uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    const uint32_t frames = rc_rx_frames;
+    const uint32_t last_ms = rc_rx_last_ms;
+    const uint8_t sw1 = rc->sw1;
+    const uint8_t sw2 = rc->sw2;
+    __set_PRIMASK(primask);
+//sw2×ó
+    if (frames == 0U || (uint32_t)(HAL_GetTick() - last_ms) >= 100U)
+    {
+        StopStand(STAND_OK);
+        return;
+    }
 
-//void ChassisReference(void)
-//{
-//	//////////////////±äÍÈ³¤
-//    const uint32_t last_frame_ms = rc_rx_last_ms;
-//    const volatile RC_ctrl_t *rc = CHASSIS.rc;
-//    const int16_t ch4 = rc->ch4;
-//    const int16_t deadband = CHASSIS_RC_DEADLINE;
+    if (switch_is_down(sw1) && switch_is_down(sw2))//Ë«ÏÂ
+    {
+        StopStand(STAND_OK);
+        stand_rc_start_armed = true;
+        return;
+    }
 
-//    if (rc_rx_frames == 0U || (uint32_t)(HAL_GetTick() - last_frame_ms) >= 100U || ch4 < -660 || ch4 > 660 ||(ch4 >= -deadband && ch4 <= deadband))
-//    {
-//        return;
-//    }
+    stand_rc_drive_selected = false;
+    if (switch_is_mid(sw1) && switch_is_down(sw2))//×óÏÂÓÒÖĞ£¬×Ô¾È
+    {
+        if (CHASSIS.mode == CHASSIS_POWERLESS && stand_rc_start_armed)
+        {
+            stand_rc_start_armed = false;
+            CHASSIS.mode = CHASSIS_selfon;
+        }
+        else if (CHASSIS.mode != CHASSIS_selfon && !stand_selfon_handoff)
+        {
+            StopStand(STAND_OK);
+        }
+        return;
+    }
 
-//    const float effective = (ch4 > 0) ? ch4 - deadband : ch4 + deadband;
-//    const float norm = effective / (660.0f - deadband);
-//    const float step_s = fp32_constrain(dt_s, 0.0f, 0.005f);
-//    float delta = stand_rc_leg_dir * norm * stand_rc_leg_rate_mps * step_s;
+    if (!switch_is_down(sw1) || !(switch_is_mid(sw2) || switch_is_up(sw2)) || CHASSIS.mode == CHASSIS_selfon || stand_selfon_handoff)
+    {
+        StopStand(STAND_OK);
+        return;
+    }
 
-//    const float left = CHASSIS.ref.rod_L0[0];
-//    const float right = CHASSIS.ref.rod_L0[1];
+    stand_rc_drive_selected = switch_is_up(sw2);
+    if (CHASSIS.mode == CHASSIS_POWERLESS)
+    {
+        if (switch_is_mid(sw2) && stand_rc_start_armed)
+        {
+            CHASSIS.mode = CHASSIS_STAND_UP;
+        }
+        stand_rc_start_armed = false;
+    }
+}
 
-//    if (delta > 0.0f)
-//    {
-//        delta = fminf(delta, fmaxf(0.0f, stand_rc_leg_max_m - fmaxf(left, right)));
-//    }
-//    else
-//    {
-//        delta = fmaxf(delta, fminf(0.0f, stand_rc_leg_min_m - fminf(left, right)));
-//    }
-
-//    CHASSIS.ref.rod_L0[0] += delta;
-//    CHASSIS.ref.rod_L0[1] += delta;
-//		///////////////////////
-//		//¸øËÙ¶È
-//		
-//		
-//		
-//}
 void ChassisReference(void)
 {
     const float forward_dir = 1.0f;
@@ -1289,9 +1644,10 @@ void ChassisReference(void)
     const float dt = fp32_constrain(dt_s, 0.0f, 0.005f);
 
     /* CH1 Ç°ºó×ß£¬CH0 ×ªÏò¡£ */
-    if (chassis_stand_mode == STAND_FIXED_BALANCE &&stand_balance_blend >= 1.0f)
+    if (CHASSIS.mode == CHASSIS_FREE && stand_balance_blend >= 1.0f)
     {
-        const bool drive_valid = fresh &&ch1 >= -660 && ch1 <= 660 && ch0 >= -660 && ch0 <= 660;
+        const bool drive_valid = stand_rc_drive_selected && fresh &&
+                                 ch1 >= -660 && ch1 <= 660 && ch0 >= -660 && ch0 <= 660;
         const float forward = drive_valid ? StandRcAxis(ch1) : 0.0f;
         const float turn = drive_valid ? StandRcAxis(ch0) : 0.0f;
 
@@ -1327,7 +1683,8 @@ void ChassisReference(void)
     }
 
     /* CH4 µ÷ÍÈ³¤¡£ */
-    if (!fresh || ch4 < -660 || ch4 > 660)
+    if (CHASSIS.mode != CHASSIS_FREE || stand_balance_blend < 1.0f || stand_selfon_handoff ||
+        !fresh || ch4 < -660 || ch4 > 660)
     {
         return;
     }

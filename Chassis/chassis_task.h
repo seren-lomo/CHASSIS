@@ -251,6 +251,15 @@ typedef struct __Imu
     float accel[3];  // m/s^2 加速度计数据
 } Imu_t;
 
+//模式选择
+typedef enum {
+    CHASSIS_POWERLESS=1,       // 底盘无力，所有控制量置0
+		CHASSIS_STAND_UP=2,   // 底盘起立，从倒地状态到站立状态的中间过程
+    CHASSIS_FREE=3,       // 底盘随云台，以云台为坐标系移动
+		CHASSIS_selfon=4,     //自救
+} ChassisMode_e;
+
+
 /**
  * @brief  底盘数据结构体
  * @note   底盘坐标使用右手系，前进方向为x轴，左方向为y轴，上方向为z轴
@@ -261,8 +270,8 @@ typedef struct
 {
     const RC_ctrl_t * rc;  // 底盘使用的遥控器指针
 	  Imu_t * imu;     // imu数据
-//	  ChassisMode_e mode;    // 底盘模式
-//    ChassisMode_e last_mode;
+	  ChassisMode_e mode;    // 底盘模式
+    ChassisMode_e last_mode;
     /*-------------------- Motors --------------------*/
     // 平衡底盘有2个驱动轮电机和4个关节电机
     Motor_s joint_motor[4];

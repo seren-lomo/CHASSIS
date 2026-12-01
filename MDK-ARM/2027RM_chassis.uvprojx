@@ -890,6 +890,11 @@
               <FileType>5</FileType>
               <FilePath>..\Chassis\wbr_lqr_table_1ms.h</FilePath>
             </File>
+            <File>
+              <FileName>wbr_lqr_poly_1ms.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Chassis\wbr_lqr_poly_1ms.h</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>

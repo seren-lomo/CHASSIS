@@ -263,7 +263,7 @@
         <Ww>
           <count>21</count>
           <WinNumber>1</WinNumber>
-          <ItemText>chassis_stand_rise_timeout_snapshot</ItemText>
+          <ItemText>chassis_stand_rise_timeout_snapshot,0x0A</ItemText>
         </Ww>
         <Ww>
           <count>22</count>
@@ -278,12 +278,27 @@
         <Ww>
           <count>24</count>
           <WinNumber>1</WinNumber>
-          <ItemText>chassis_wheel_test_tor[0]</ItemText>
+          <ItemText>chassis_wheel_test_tor[0],0x0A</ItemText>
         </Ww>
         <Ww>
           <count>25</count>
           <WinNumber>1</WinNumber>
-          <ItemText>chassis_wheel_test_tor[1]</ItemText>
+          <ItemText>chassis_wheel_test_tor[1],0x0A</ItemText>
+        </Ww>
+        <Ww>
+          <count>26</count>
+          <WinNumber>1</WinNumber>
+          <ItemText>ChassisMode_e</ItemText>
+        </Ww>
+        <Ww>
+          <count>27</count>
+          <WinNumber>1</WinNumber>
+          <ItemText>rc_rx_frames,0x0A</ItemText>
+        </Ww>
+        <Ww>
+          <count>28</count>
+          <WinNumber>1</WinNumber>
+          <ItemText>chassis_stand_fault</ItemText>
         </Ww>
       </WatchWindow1>
       <WatchWindow2>
@@ -1664,6 +1679,18 @@
       <bDave2>0</bDave2>
       <PathWithFileName>..\Chassis\wbr_lqr_table_1ms.h</PathWithFileName>
       <FilenameWithoutPath>wbr_lqr_table_1ms.h</FilenameWithoutPath>
+      <RteFlg>0</RteFlg>
+      <bShared>0</bShared>
+    </File>
+    <File>
+      <GroupNumber>10</GroupNumber>
+      <FileNumber>93</FileNumber>
+      <FileType>5</FileType>
+      <tvExp>0</tvExp>
+      <tvExpOptDlg>0</tvExpOptDlg>
+      <bDave2>0</bDave2>
+      <PathWithFileName>..\Chassis\wbr_lqr_poly_1ms.h</PathWithFileName>
+      <FilenameWithoutPath>wbr_lqr_poly_1ms.h</FilenameWithoutPath>
       <RteFlg>0</RteFlg>
       <bShared>0</bShared>
     </File>
