@@ -107,7 +107,7 @@ static const StandPoseLimits_s stand_pose_limits[] = {
 
 
 /* ÇÐÎÞÁ¦ºóµÄ¶ÌÔÝËÙ¶È×èÄá£¬·ÀÖ¹ 450N Æøµ¯»ÉË²¼äµ¯Æð */
-static const float stand_powerless_damp_kd = 6.5f;             /* ×èÄáÏµÊý N¡¤m/(rad/s)£¬Æ«¿ì¿É¼Óµ½ 6.0~8.0 */
+static const float stand_powerless_damp_kd = 2.6f;             /* ×èÄáÏµÊý N¡¤m/(rad/s)£¬Æ«¿ì¿É¼Óµ½ 6.0~8.0 */
 static const float stand_powerless_damp_tor_limit_nm = 16.0f;  /* µ¥¹Ø½Ú×èÄáÁ¦¾ØÉÏÏÞ N¡¤m */
 static const uint32_t stand_powerless_damp_ms = 1500U;         /* ×èÄá³ÖÐøÊ±¼ä 1.5 s£¬ÂäµØºó×Ô¶¯±ä´¿ÁãÁ¦ */
 static bool stand_powerless_damp_active;
@@ -144,6 +144,10 @@ volatile float chassis_stand_support_est_n[2];
 static const float stand_rise_min_support_n = 30.0f;
 static const float stand_belly_clear_margin_m = 0.005f;
 static float stand_rise_clear_height_m[2];
+
+static uint32_t stand_balance_enter_tick;
+
+
 
 typedef struct
 {
@@ -1312,8 +1316,12 @@ static void ConsoleNormal(void)
             memset(CHASSIS.lqr.wbr_xref, 0, sizeof(CHASSIS.lqr.wbr_xref));
             CHASSIS.lqr.wbr_xref[0] = CHASSIS.fdb.state.s;
             CHASSIS.lqr.wbr_xref[2] = CHASSIS.fdb.state.yaw;
-            stand_rc_drive_armed = false;
+					/* ´Óµ±Ç°Ç°Çã½ÇµÄ 70% Æ½»¬¹ý¶Éµ½ 0¡ã£¬±ÜÃâ 30¡ã ½×Ô¾°ÑÂÖ×ÓÃÍË¦³öÈ¥ */
+            CHASSIS.lqr.wbr_xref[8] = fp32_constrain(0.70f * CHASSIS.fdb.body.phi, -0.45f, 0.45f);
+            
+					  stand_rc_drive_armed = false;
 					  stand_selfon_handoff = false;
+					  stand_balance_enter_tick = now;
             CHASSIS.mode = CHASSIS_FREE;
         }
         else if ((uint32_t)(now - stand_rise_phase_tick) >=
@@ -1330,15 +1338,18 @@ static void ConsoleNormal(void)
         }
     }
   if (CHASSIS.mode == CHASSIS_FREE)
-    {
-        ChassisReference();
+    {  //¸©Ñö²Î¿¼¹éÁãÐ±ÆÂ
+			  const float phi_ref_step = 1.0f * fp32_constrain(dt_s, 0.0f, 0.005f);
+        CHASSIS.lqr.wbr_xref[8] -= fp32_constrain(CHASSIS.lqr.wbr_xref[8], -phi_ref_step, phi_ref_step);
+        
+			   ChassisReference();
         CalcLQR();
         if (!CHASSIS.lqr.wbr_lqr_valid)
         {
             StopStand(STAND_LQR_INVALID);
             return;
         }
-        stand_balance_blend = fminf(1.0f, stand_balance_blend + 0.02f);
+        stand_balance_blend = fminf(1.0f, stand_balance_blend + 0.01f);
     }
     else
     {
@@ -1528,7 +1539,7 @@ volatile uint8_t chassis_wheel_test_en = 0U;             /* ÉèÎª 1 ¿ªÆôÂÖì±µ¥¶À²
 volatile float chassis_wheel_test_tor[2] = {0.27f, 0.72f};
 void SendWheelMotorCmd(void)
 {
-    const float current_count_limit = stand_balance_blend * 14000.0f;
+    const float current_count_limit = stand_balance_blend * 16000.0f;
     int16_t right_current = 0;
     int16_t left_current = 0;
 
