@@ -81,8 +81,13 @@ enum
     STAND_RISE_LIFT,
     STAND_RISE_RECENTER,
     STAND_RISE_HOLD,
-    STAND_RISE_PREPOSITION
+    STAND_RISE_PREPOSITION,
+	  STAND_RISE_LIE_DOWN//落腹趴下
 };
+
+
+
+
 
 typedef struct
 {
@@ -107,7 +112,7 @@ static const StandPoseLimits_s stand_pose_limits[] = {
 
 
 /* 切无力后的短暂速度阻尼，防止 450N 气弹簧瞬间弹起 */
-static const float stand_powerless_damp_kd = 2.6f;             /* 阻尼系数 N·m/(rad/s)，偏快可加到 6.0~8.0 */
+static const float stand_powerless_damp_kd = 2.4f;             /* 阻尼系数 N·m/(rad/s)，偏快可加到 6.0~8.0 */
 static const float stand_powerless_damp_tor_limit_nm = 16.0f;  /* 单关节阻尼力矩上限 N·m */
 static const uint32_t stand_powerless_damp_ms = 1500U;         /* 阻尼持续时间 1.5 s，落地后自动变纯零力 */
 static bool stand_powerless_damp_active;
@@ -146,7 +151,11 @@ static const float stand_belly_clear_margin_m = 0.005f;
 static float stand_rise_clear_height_m[2];
 
 static uint32_t stand_balance_enter_tick;
-
+//落复趴下
+static bool     stand_rc_drive_entered;
+static bool     stand_lie_down_active;
+static uint32_t stand_lie_down_tick;
+static float    stand_lie_down_ready_s;
 
 
 typedef struct
@@ -656,7 +665,14 @@ static float LimitStandLegForce(float force, float swing, float J[2][2], float j
 
 static void LegTorqueController(float support_force, float joint_torque_limit)
 {
-     const bool rising = CHASSIS.mode == CHASSIS_STAND_UP && chassis_stand_rise_phase != STAND_RISE_HOLD;//support_force固定力BODY_MASS_FN 
+	//落复
+	const bool lying_down_drop = CHASSIS.mode == CHASSIS_STAND_UP &&
+                                 chassis_stand_rise_phase == STAND_RISE_LIE_DOWN;
+    const bool rising = CHASSIS.mode == CHASSIS_STAND_UP &&
+                        chassis_stand_rise_phase != STAND_RISE_HOLD &&
+                        !lying_down_drop;
+	///////
+   //  const bool rising = CHASSIS.mode == CHASSIS_STAND_UP && chassis_stand_rise_phase != STAND_RISE_HOLD;//support_force固定力BODY_MASS_FN 
 
     const bool ground_rise = rising && stand_rise_from_ground;
     const float swing_kp = chassis_stand_rise_phase == STAND_RISE_PREPOSITION? stand_rise_preposition_swing_kp : 10.0f;
@@ -682,18 +698,32 @@ static void LegTorqueController(float support_force, float joint_torque_limit)
        const float axial_support = ground_rise? (positioning_legs ? 0.5f : 1.0f) * vertical_load * cosf(leg->rod.Theta): vertical_load;
 
 
-			force = stand_support_blend * (axial_support + F_pd - leg->rod.F_spring);
-//        if (rising)
-//        {
-//            const float theta_error = leg->rod.Theta - CHASSIS.ref.rod_Angle[i];
-//					  const float swing_limit = ground_rise ? 12.0f : 3.0f;
-//            support_swing = fp32_constrain(swing_kp * theta_error - leg->rod.dPhi0, -swing_limit, swing_limit);
-//            if (ground_rise)
-//            {
-//                support_swing += vertical_load * leg->rod.L0 * sinf(leg->rod.Theta);
-//            }
-//        }
-       if (rising)
+		//	force = stand_support_blend * (axial_support + F_pd - leg->rod.F_spring);
+   /////////////////////新增
+			if (lying_down_drop)
+        {
+            /* 复刻第二个代码 CHASSIS_STAND_UP：撤掉支撑力，-30N 负前馈+缩腿PD 抵消 450N 气弹簧 */
+            force = -30.0f + F_pd - leg->rod.F_spring;
+        }
+        else
+        {
+            float net_axial = axial_support + F_pd;
+            if (stand_lie_down_active && CHASSIS.mode == CHASSIS_FREE)
+            {
+                /* 速降时保留 15N/腿压地力，防止急缩把轮子拽离地打滑 */
+                net_axial = fmaxf(net_axial, 15.0f);
+            }
+            force = stand_support_blend * (net_axial - leg->rod.F_spring);
+        }
+
+        if (lying_down_drop)
+        {
+            const float theta_error = leg->rod.Theta - CHASSIS.ref.rod_Angle[i];
+            support_swing = fp32_constrain(12.0f * theta_error - 2.0f * leg->rod.dPhi0, -6.0f, 6.0f);
+        }
+		////////////////	
+			
+    else   if (rising)
         {
             const float theta_error = leg->rod.Theta - CHASSIS.ref.rod_Angle[i];
             const float swing_kd = ground_rise ? 2.5f : 1.0f;
@@ -729,19 +759,22 @@ static void LegTorqueController(float support_force, float joint_torque_limit)
     }
 }
 
+
 static void StopStand(uint8_t fault)
 {
     if (CHASSIS.mode == CHASSIS_FREE)
     {
         chassis_stand_balance_trace.exit_fault = fault;
     }
-		
-		if (CHASSIS.mode == CHASSIS_FREE || CHASSIS.mode == CHASSIS_STAND_UP)
+
+    /* 正常趴下落地后直接纯零力；仅站立/起立急停时启用短时防弹阻尼 */
+    if (CHASSIS.mode == CHASSIS_FREE ||
+        (CHASSIS.mode == CHASSIS_STAND_UP && chassis_stand_rise_phase != STAND_RISE_LIE_DOWN))
     {
         stand_powerless_damp_active = true;
         stand_powerless_damp_start_tick = osKernelGetTickCount();
     }
-		
+
     if (fault != STAND_OK)
     {
         chassis_stand_fault = fault;
@@ -756,6 +789,9 @@ static void StopStand(uint8_t fault)
     stand_rc_start_armed = false;
     stand_rc_drive_selected = false;
     stand_rc_drive_armed = false;
+    stand_rc_drive_entered = false;
+    stand_lie_down_active = false;
+    stand_lie_down_ready_s = 0.0f;
     chassis_selfon_phase = STAND_SELFON_IDLE;
     stand_selfon_handoff = false;
     stand_selfon_ready_s = 0.0f;
@@ -774,6 +810,54 @@ static void StopStand(uint8_t fault)
         CHASSIS.joint_motor[i].set.tor = 0.0f;
     }
 }
+    /* 后面原有清零代码保持不变 */
+//static void StopStand(uint8_t fault)
+//{
+//	
+//	
+//    if (CHASSIS.mode == CHASSIS_FREE)
+//    {
+//        chassis_stand_balance_trace.exit_fault = fault;
+//    }
+//		
+//		if (CHASSIS.mode == CHASSIS_FREE || CHASSIS.mode == CHASSIS_STAND_UP)
+//    {
+//        stand_powerless_damp_active = true;
+//        stand_powerless_damp_start_tick = osKernelGetTickCount();
+//    }
+//		
+//    if (fault != STAND_OK)
+//    {
+//        chassis_stand_fault = fault;
+//    }
+
+//    CHASSIS.mode = CHASSIS_POWERLESS;
+//    chassis_stand_rise_phase = STAND_RISE_IDLE;
+//    stand_support_blend = 0.0f;
+//    stand_rise_load_blend = 0.0f;
+//    stand_rise_from_ground = false;
+//    stand_balance_blend = 0.0f;
+//    stand_rc_start_armed = false;
+//    stand_rc_drive_selected = false;
+//    stand_rc_drive_armed = false;
+//    chassis_selfon_phase = STAND_SELFON_IDLE;
+//    stand_selfon_handoff = false;
+//    stand_selfon_ready_s = 0.0f;
+//    chassis_stand_force_limited_mask = 0U;
+//    CHASSIS.lqr.wbr_lqr_valid = 0;
+//    memset(&CHASSIS.cmd, 0, sizeof(CHASSIS.cmd));
+//    memset(CHASSIS.lqr.wbr_u, 0, sizeof(CHASSIS.lqr.wbr_u));
+
+//    for (uint8_t i = 0U; i < 2U; ++i)
+//    {
+//        chassis_stand_requested_f0[i] = 0.0f;
+//        CHASSIS.wheel_motor[i].set.tor = 0.0f;
+//    }
+//    for (uint8_t i = 0U; i < 4U; ++i)
+//    {
+//        CHASSIS.joint_motor[i].set.tor = 0.0f;
+//    }
+//}
 
 //	检查车身俯仰、侧倾、左右腿摆角、腿长、雅可比是否接近奇异，以及反馈是否有效
 static uint16_t StandPoseFaultMask(const StandPoseLimits_s *limits)
@@ -1237,6 +1321,88 @@ static void UpdateStandSelfOn(void)
                                       stand_selfon_torque_limit_nm);
     }
 }
+////////////////////趴下函数（15kg车）
+/* 阶段 0（平衡态）：从任意腿长速降到 ~0.15m，并微退轮子把腿带到身后，防止撤支撑时屁股后坐 */
+static bool UpdateStandLieDownPrep(uint32_t now)
+{
+    const float dt = fp32_constrain(dt_s, 0.0f, 0.005f);
+    const float step_l0 = 0.60f * dt;
+    float *ref = CHASSIS.lqr.wbr_xref;
+
+    ref[1] = 0.0f;
+    ref[3] = 0.0f;
+    for (uint8_t i = 0U; i < 2U; ++i)
+    {
+        CHASSIS.ref.rod_L0[i] += fp32_constrain(0.142f - CHASSIS.ref.rod_L0[i], -step_l0, step_l0);
+    }
+
+    /* 腿降到 0.19m 以内后，放开位移锁死并轻微后带双腿 */
+    if (CHASSIS.fdb.leg[0].rod.L0 <= 0.19f && CHASSIS.fdb.leg[1].rod.L0 <= 0.19f)
+    {
+        ref[0] = CHASSIS.fdb.state.s;
+        ref[4] = 0.28f; /* +16 deg，腿在身后 */
+        ref[6] = 0.28f;
+        ref[8] = 0.08f; /* +4.5 deg 轻微前倾，引导机腹平落 */
+    }
+
+    const bool crouched = CHASSIS.fdb.leg[0].rod.L0 <= 0.165f &&
+                          CHASSIS.fdb.leg[1].rod.L0 <= 0.165f;
+    const bool legs_back = CHASSIS.fdb.leg[0].rod.Theta >= 0.14f &&
+                           CHASSIS.fdb.leg[1].rod.Theta >= 0.14f;
+
+    if ((crouched && legs_back) || (uint32_t)(now - stand_lie_down_tick) >= 800U)
+    {
+        /* 切入复刻第二个代码的“轮子断电 + 强缩腿落腹”阶段 */
+        CHASSIS.mode = CHASSIS_STAND_UP;
+        chassis_stand_rise_phase = STAND_RISE_LIE_DOWN;
+        stand_rise_phase_tick = now;
+        stand_lie_down_ready_s = 0.0f;
+        stand_balance_blend = 0.0f;
+        stand_rise_load_blend = 0.0f;
+        stand_rise_from_ground = false;
+        CHASSIS.ref.rod_L0[0] = 0.145f;
+        CHASSIS.ref.rod_L0[1] = 0.145f;
+        CHASSIS.ref.rod_Angle[0] = CHASSIS.fdb.leg[0].rod.Theta;
+        CHASSIS.ref.rod_Angle[1] = CHASSIS.fdb.leg[1].rod.Theta;
+        return true;
+    }
+    return false;
+}
+
+/* 阶段 1（撤支撑落腹）：轮毂归零，强缩腿抵消 450N 气弹簧并把腿后摆过 60°，随后自动断电趴平 */
+static bool UpdateStandLieDownDrop(uint32_t now)
+{
+    const float dt = fp32_constrain(dt_s, 0.0f, 0.005f);
+    const float angle_step = 2.0f * dt;
+    bool belly_down = true;
+    bool legs_swept = true;
+
+    for (uint8_t i = 0U; i < 2U; ++i)
+    {
+        const Leg_t *leg = &CHASSIS.fdb.leg[i];
+        const float theta = leg->rod.Theta;
+        const float goal_angle = 1.15f; /* 目标后摆 66 deg */
+        float next_angle = CHASSIS.ref.rod_Angle[i] +
+                           fp32_constrain(goal_angle - CHASSIS.ref.rod_Angle[i], -angle_step, angle_step);
+        /* 限制目标角超前实测角不超过 0.35 rad，保证平滑向后滑出 */
+        CHASSIS.ref.rod_Angle[i] = fp32_constrain(next_angle, theta - 0.35f, theta + 0.35f);
+
+        /* 摆过 50° 后允许腿长随趴地几何微放，避免与地面顶死 */
+        float l0_target = 0.145f;
+        if (theta >= 0.87f)
+        {
+            l0_target = fp32_constrain(0.095f / fmaxf(cosf(theta), 0.25f), 0.145f, MAX_LEG_LENGTH);
+        }
+        CHASSIS.ref.rod_L0[i] = l0_target;
+
+        belly_down = belly_down && chassis_stand_hip_height_m[i] <= 0.115f;
+        legs_swept = legs_swept && theta >= 1.05f; /* 双腿均超过 60°，气弹簧竖直分力 < 75N */
+    }
+
+    stand_lie_down_ready_s = (belly_down && legs_swept) ? stand_lie_down_ready_s + dt : 0.0f;
+    return stand_lie_down_ready_s >= 0.05f || (uint32_t)(now - stand_rise_phase_tick) >= 1200U;
+}
+/////////////////////
 
 //	控制流程的总调度
 static void ConsoleNormal(void)
@@ -1272,10 +1438,16 @@ static void ConsoleNormal(void)
         StopStand(STAND_MOTOR_OFFLINE);
         return;
     }
+		const bool lying_down_drop = rising && chassis_stand_rise_phase == STAND_RISE_LIE_DOWN;
     const bool preposition = rising && (chassis_stand_rise_phase == STAND_RISE_PREPOSITION ||
         (chassis_stand_rise_phase == STAND_RISE_IDLE && StandStartNeedsPreposition()));
-    const StandPoseLimits_s *limits = preposition ? &stand_pose_limits[STAND_POSE_GROUND] :
-        &stand_pose_limits[rising ? STAND_POSE_SUPPORTED : STAND_POSE_RUNNING];
+    const StandPoseLimits_s *limits = (preposition || lying_down_drop)
+        ? &stand_pose_limits[STAND_POSE_GROUND]
+        : &stand_pose_limits[rising ? STAND_POSE_SUPPORTED : STAND_POSE_RUNNING];
+//    const bool preposition = rising && (chassis_stand_rise_phase == STAND_RISE_PREPOSITION ||
+//        (chassis_stand_rise_phase == STAND_RISE_IDLE && StandStartNeedsPreposition()));
+//    const StandPoseLimits_s *limits = preposition ? &stand_pose_limits[STAND_POSE_GROUND] :
+//        &stand_pose_limits[rising ? STAND_POSE_SUPPORTED : STAND_POSE_RUNNING];
   uint16_t pose_fault = StandPoseFaultMask(limits);
     if (holding && !StandSupportHoldRateValid())
     {
@@ -1300,6 +1472,17 @@ static void ConsoleNormal(void)
    if (CHASSIS.mode == CHASSIS_STAND_UP &&chassis_stand_rise_phase != STAND_RISE_HOLD)
     {
         const uint32_t now = osKernelGetTickCount();
+			/////////
+			if (lying_down_drop)
+        {
+            if (UpdateStandLieDownDrop(now))
+            {
+                StopStand(STAND_OK);
+                return;
+            }
+        }
+				else{ 
+			/////////
         if (chassis_stand_rise_phase == STAND_RISE_IDLE)
         {
             PID_clear(&CHASSIS.pid.roll_angle);
@@ -1337,19 +1520,61 @@ static void ConsoleNormal(void)
             HoldStandAfterFault(STAND_RISE_TIMEOUT);
         }
     }
-  if (CHASSIS.mode == CHASSIS_FREE)
-    {  //俯仰参考归零斜坡
-			  const float phi_ref_step = 1.0f * fp32_constrain(dt_s, 0.0f, 0.005f);
-        CHASSIS.lqr.wbr_xref[8] -= fp32_constrain(CHASSIS.lqr.wbr_xref[8], -phi_ref_step, phi_ref_step);
-        
-			   ChassisReference();
-        CalcLQR();
-        if (!CHASSIS.lqr.wbr_lqr_valid)
+	}
+//  if (CHASSIS.mode == CHASSIS_FREE)
+//    {  //俯仰参考归零斜坡
+//			  const float phi_ref_step = 1.0f * fp32_constrain(dt_s, 0.0f, 0.005f);
+//        CHASSIS.lqr.wbr_xref[8] -= fp32_constrain(CHASSIS.lqr.wbr_xref[8], -phi_ref_step, phi_ref_step);
+//              ChassisReference();
+//         CalcLQR();
+//        if (!CHASSIS.lqr.wbr_lqr_valid)
+//        {
+//            StopStand(STAND_LQR_INVALID);
+//            return;
+//        }
+//        stand_balance_blend = fminf(1.0f, stand_balance_blend + 0.01f);
+//    }
+//    else
+//    {
+//        stand_balance_blend = 0.0f;
+//        CHASSIS.lqr.wbr_lqr_valid = 0;
+//        memset(CHASSIS.lqr.wbr_u, 0, sizeof(CHASSIS.lqr.wbr_u));
+//    }
+
+//    const bool positioning_legs = chassis_stand_rise_phase == STAND_RISE_PREPOSITION;
+//if (!positioning_legs ||stand_rise_load_blend > 0.0f ||
+//        (fabsf(CHASSIS.fdb.leg[0].rod.Theta) <= stand_rise_preposition_load_angle_rad &&
+//         fabsf(CHASSIS.fdb.leg[1].rod.Theta) <= stand_rise_preposition_load_angle_rad &&
+//         CHASSIS.fdb.leg[0].rod.L0 <= 0.195f &&
+//         CHASSIS.fdb.leg[1].rod.L0 <= 0.195f))
+//    {
+//        stand_rise_load_blend = fminf(1.0f, stand_rise_load_blend + 0.002f);
+//    }
+////////////
+if (CHASSIS.mode == CHASSIS_FREE)
+    {
+        if (stand_lie_down_active && UpdateStandLieDownPrep(osKernelGetTickCount()))
         {
-            StopStand(STAND_LQR_INVALID);
-            return;
+            stand_balance_blend = 0.0f;
+            CHASSIS.lqr.wbr_lqr_valid = 0;
+            memset(CHASSIS.lqr.wbr_u, 0, sizeof(CHASSIS.lqr.wbr_u));
         }
-        stand_balance_blend = fminf(1.0f, stand_balance_blend + 0.01f);
+        else
+        {
+            if (!stand_lie_down_active)
+            {
+                const float phi_ref_step = 1.0f * fp32_constrain(dt_s, 0.0f, 0.005f);
+                CHASSIS.lqr.wbr_xref[8] -= fp32_constrain(CHASSIS.lqr.wbr_xref[8], -phi_ref_step, phi_ref_step);
+                ChassisReference();
+            }
+            CalcLQR();
+            if (!CHASSIS.lqr.wbr_lqr_valid)
+            {
+                StopStand(STAND_LQR_INVALID);
+                return;
+            }
+            stand_balance_blend = fminf(1.0f, stand_balance_blend + 0.01f);
+        }
     }
     else
     {
@@ -1359,14 +1584,21 @@ static void ConsoleNormal(void)
     }
 
     const bool positioning_legs = chassis_stand_rise_phase == STAND_RISE_PREPOSITION;
-if (!positioning_legs ||stand_rise_load_blend > 0.0f ||
-        (fabsf(CHASSIS.fdb.leg[0].rod.Theta) <= stand_rise_preposition_load_angle_rad &&
-         fabsf(CHASSIS.fdb.leg[1].rod.Theta) <= stand_rise_preposition_load_angle_rad &&
-         CHASSIS.fdb.leg[0].rod.L0 <= 0.195f &&
-         CHASSIS.fdb.leg[1].rod.L0 <= 0.195f))
+    const bool in_lie_down_drop = CHASSIS.mode == CHASSIS_STAND_UP &&
+                                  chassis_stand_rise_phase == STAND_RISE_LIE_DOWN;
+    if (in_lie_down_drop)
+    {
+        stand_rise_load_blend = 0.0f;
+    }
+    else if (!positioning_legs || stand_rise_load_blend > 0.0f ||
+             (fabsf(CHASSIS.fdb.leg[0].rod.Theta) <= stand_rise_preposition_load_angle_rad &&
+              fabsf(CHASSIS.fdb.leg[1].rod.Theta) <= stand_rise_preposition_load_angle_rad &&
+              CHASSIS.fdb.leg[0].rod.L0 <= 0.195f &&
+              CHASSIS.fdb.leg[1].rod.L0 <= 0.195f))
     {
         stand_rise_load_blend = fminf(1.0f, stand_rise_load_blend + 0.002f);
     }
+		////////
     const float joint_torque_limit = fminf(MAX_JOINT_TOR,
         positioning_legs ? stand_rise_preposition_torque_limit_nm : 34.0f);
     LegTorqueController(support_force, joint_torque_limit);
@@ -1604,6 +1836,7 @@ void ChassisSetMode(void)
         return;
     }
 
+
     stand_rc_drive_selected = false;
     if (switch_is_mid(sw1) && switch_is_down(sw2))//左下右中，自救
     {
@@ -1618,7 +1851,46 @@ void ChassisSetMode(void)
         }
         return;
     }
+//“左上拨回左中”触发趴下
+		/* 行驶态(左上右下)拨回左中右下，或右拨杆拨中档(左中右中/左上右中)：触发收腿趴下 */
+    const bool rc_lie_down =
+        (switch_is_mid(sw1) && (switch_is_mid(sw2) || switch_is_up(sw2))) ||
+        (stand_rc_drive_entered && switch_is_down(sw1) && switch_is_mid(sw2));
 
+    if (rc_lie_down)
+    {
+        if (CHASSIS.mode == CHASSIS_FREE)
+        {
+            if (!stand_lie_down_active)
+            {
+                stand_lie_down_active = true;
+                stand_lie_down_tick = osKernelGetTickCount();
+            }
+            stand_rc_drive_selected = false;
+            stand_rc_drive_armed = false;
+            return;
+        }
+        if (CHASSIS.mode == CHASSIS_STAND_UP && chassis_stand_rise_phase == STAND_RISE_LIE_DOWN)
+        {
+            return;
+        }
+        StopStand(STAND_OK);
+        return;
+    }
+
+    /* 速降中途若拨回左上右下，取消趴下恢复平衡 */
+    if (stand_lie_down_active && CHASSIS.mode == CHASSIS_FREE)
+    {
+        stand_lie_down_active = false;
+        CHASSIS.lqr.wbr_xref[4] = 0.0f;
+        CHASSIS.lqr.wbr_xref[6] = 0.0f;
+        CHASSIS.lqr.wbr_xref[8] = 0.0f;
+    }
+		///////////////
+		
+		
+		
+		
     if (!switch_is_down(sw1) || !(switch_is_mid(sw2) || switch_is_up(sw2)) || CHASSIS.mode == CHASSIS_selfon || stand_selfon_handoff)
     {
         StopStand(STAND_OK);
@@ -1626,6 +1898,13 @@ void ChassisSetMode(void)
     }
 
     stand_rc_drive_selected = switch_is_up(sw2);
+		///////////////
+		stand_rc_drive_selected = switch_is_up(sw2);
+    if (CHASSIS.mode == CHASSIS_FREE && stand_rc_drive_selected)
+    {
+        stand_rc_drive_entered = true;
+    }
+		//////////////
     if (CHASSIS.mode == CHASSIS_POWERLESS)
     {
         if (switch_is_mid(sw2) && stand_rc_start_armed)
