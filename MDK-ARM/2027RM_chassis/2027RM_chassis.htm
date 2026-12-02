@@ -3,7 +3,7 @@
 <title>Static Call Graph - [2027RM_chassis\2027RM_chassis.axf]</title></head>
 <body><HR>
 <H1>Static Call Graph for image 2027RM_chassis\2027RM_chassis.axf</H1><HR>
-<BR><P>#&#060CALLGRAPH&#062# ARM Linker, 5060960: Last Updated: Wed Dec 02 19:22:15 2026
+<BR><P>#&#060CALLGRAPH&#062# ARM Linker, 5060960: Last Updated: Wed Dec 02 20:05:04 2026
 <BR><P>
 <H3>Maximum Stack Usage =        344 bytes + Unknown(Functions without stacksize, Cycles, Untraceable Function Pointers)</H3><H3>
 Call chain for Maximum Stack Depth:</H3>
@@ -1059,8 +1059,8 @@ Global Symbols
 <BR>[Called By]<UL><LI><a href="#[a2]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;chassis_task
 </UL>
 
-<P><STRONG><a name="[fe]"></a>ChassisSetMode</STRONG> (Thumb, 356 bytes, Stack size 32 bytes, chassis_task.o(i.ChassisSetMode))
-<BR><BR>[Stack]<UL><LI>Max Depth = 88<LI>Call Chain = ChassisSetMode &rArr; StopStand &rArr; osKernelGetTickCount &rArr; xTaskGetTickCountFromISR &rArr; vPortValidateInterruptPriority
+<P><STRONG><a name="[fe]"></a>ChassisSetMode</STRONG> (Thumb, 358 bytes, Stack size 24 bytes, chassis_task.o(i.ChassisSetMode))
+<BR><BR>[Stack]<UL><LI>Max Depth = 80<LI>Call Chain = ChassisSetMode &rArr; StopStand &rArr; osKernelGetTickCount &rArr; xTaskGetTickCountFromISR &rArr; vPortValidateInterruptPriority
 </UL>
 <BR>[Calls]<UL><LI><a href="#[f7]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;HAL_GetTick
 <LI><a href="#[f0]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;osKernelGetTickCount
@@ -4642,6 +4642,7 @@ Local Symbols
 </UL>
 <BR>[Called By]<UL><LI><a href="#[101]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;UpdateStandSelfOn
 <LI><a href="#[108]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;UpdateStandRise
+<LI><a href="#[10b]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;UpdateStandLieDownPrep
 <LI><a href="#[100]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;ConsoleNormal
 </UL>
 
@@ -4687,10 +4688,12 @@ Local Symbols
 <BR>[Called By]<UL><LI><a href="#[100]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;ConsoleNormal
 </UL>
 
-<P><STRONG><a name="[10b]"></a>UpdateStandLieDownPrep</STRONG> (Thumb, 294 bytes, Stack size 48 bytes, chassis_task.o(i.UpdateStandLieDownPrep))
-<BR><BR>[Stack]<UL><LI>Max Depth = 48<LI>Call Chain = UpdateStandLieDownPrep
+<P><STRONG><a name="[10b]"></a>UpdateStandLieDownPrep</STRONG> (Thumb, 316 bytes, Stack size 48 bytes, chassis_task.o(i.UpdateStandLieDownPrep))
+<BR><BR>[Stack]<UL><LI>Max Depth = 64<LI>Call Chain = UpdateStandLieDownPrep &rArr; StandSupportHoldRateValid
 </UL>
-<BR>[Calls]<UL><LI><a href="#[eb]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;fp32_constrain
+<BR>[Calls]<UL><LI><a href="#[10c]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;fabsf
+<LI><a href="#[104]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;StandSupportHoldRateValid
+<LI><a href="#[eb]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;fp32_constrain
 </UL>
 <BR>[Called By]<UL><LI><a href="#[100]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;ConsoleNormal
 </UL>
@@ -4755,6 +4758,7 @@ Local Symbols
 <BR><BR>[Called By]<UL><LI><a href="#[101]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;UpdateStandSelfOn
 <LI><a href="#[108]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;UpdateStandRise
 <LI><a href="#[205]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;UpdateStandPreposition
+<LI><a href="#[10b]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;UpdateStandLieDownPrep
 <LI><a href="#[1f5]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;UpdateStandBalanceTrace
 <LI><a href="#[1f4]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;StandWheelCurrent
 <LI><a href="#[104]">&gt;&gt;</a>&nbsp;&nbsp;&nbsp;StandSupportHoldRateValid

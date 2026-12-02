@@ -1335,23 +1335,35 @@ static bool UpdateStandLieDownPrep(uint32_t now)
     {
         CHASSIS.ref.rod_L0[i] += fp32_constrain(0.142f - CHASSIS.ref.rod_L0[i], -step_l0, step_l0);
     }
+const float lie_down_low_length_m = 0.20f;  // 用实车验证过的低腿上限
+const bool crouched =
+    CHASSIS.fdb.leg[0].rod.L0 <= lie_down_low_length_m &&
+    CHASSIS.fdb.leg[1].rod.L0 <= lie_down_low_length_m;
 
-    /* 腿降到 0.19m 以内后，放开位移锁死并轻微后带双腿 */
-    if (CHASSIS.fdb.leg[0].rod.L0 <= 0.19f && CHASSIS.fdb.leg[1].rod.L0 <= 0.19f)
-    {
-        ref[0] = CHASSIS.fdb.state.s;
-        ref[4] = 0.28f; /* +16 deg，腿在身后 */
-        ref[6] = 0.28f;
-        ref[8] = 0.08f; /* +4.5 deg 轻微前倾，引导机腹平落 */
-    }
+if (crouched)
+{
+    ref[0] = CHASSIS.fdb.state.s;
+    ref[4] = 0.28f;
+    ref[6] = 0.28f;
+    ref[8] = 0.08f;
+}
+//    /* 腿降到 0.19m 以内后，放开位移锁死并轻微后带双腿 */
+//    if (CHASSIS.fdb.leg[0].rod.L0 <= 0.165f && CHASSIS.fdb.leg[1].rod.L0 <= 0.165f)//0.19
+//    {
+//        ref[0] = CHASSIS.fdb.state.s;
+//        ref[4] = 0.28f; /* +16 deg，腿在身后 */
+//        ref[6] = 0.28f;
+//        ref[8] = 0.08f; /* +4.5 deg 轻微前倾，引导机腹平落 */
+//    }
 
-    const bool crouched = CHASSIS.fdb.leg[0].rod.L0 <= 0.165f &&
-                          CHASSIS.fdb.leg[1].rod.L0 <= 0.165f;
     const bool legs_back = CHASSIS.fdb.leg[0].rod.Theta >= 0.14f &&
                            CHASSIS.fdb.leg[1].rod.Theta >= 0.14f;
-
-    if ((crouched && legs_back) || (uint32_t)(now - stand_lie_down_tick) >= 800U)
-    {
+const bool legs_settled =
+    fabsf(CHASSIS.fdb.leg[0].rod.dL0) < 0.03f &&
+    fabsf(CHASSIS.fdb.leg[1].rod.dL0) < 0.03f;
+    //if ((crouched && legs_back) || (uint32_t)(now - stand_lie_down_tick) >= 800U)
+    if (crouched && legs_back && legs_settled && StandSupportHoldRateValid())
+		{
         /* 切入复刻第二个代码的“轮子断电 + 强缩腿落腹”阶段 */
         CHASSIS.mode = CHASSIS_STAND_UP;
         chassis_stand_rise_phase = STAND_RISE_LIE_DOWN;
@@ -1819,7 +1831,7 @@ void ChassisSetMode(void)
     __disable_irq();
     const uint32_t frames = rc_rx_frames;
     const uint32_t last_ms = rc_rx_last_ms;
-    const uint8_t sw1 = rc->sw1;
+    const uint8_t sw1 = rc->sw1;//右
     const uint8_t sw2 = rc->sw2;
     __set_PRIMASK(primask);
 //sw2左
@@ -1829,12 +1841,12 @@ void ChassisSetMode(void)
         return;
     }
 
-    if (switch_is_down(sw1) && switch_is_down(sw2))//双下
-    {
-        StopStand(STAND_OK);
-        stand_rc_start_armed = true;
-        return;
-    }
+//    if (switch_is_down(sw1) && switch_is_down(sw2))//双下
+//    {
+//        StopStand(STAND_OK);
+//        stand_rc_start_armed = true;
+//        return;
+//    }
 
 
     stand_rc_drive_selected = false;
@@ -1851,11 +1863,20 @@ void ChassisSetMode(void)
         }
         return;
     }
+		
+		//双下
+		const bool both_down = switch_is_down(sw1) && switch_is_down(sw2);
+
+if (both_down && CHASSIS.mode == CHASSIS_POWERLESS)
+{
+    stand_rc_start_armed = true;
+    return;
+}
+		
+		
 //“左上拨回左中”触发趴下
 		/* 行驶态(左上右下)拨回左中右下，或右拨杆拨中档(左中右中/左上右中)：触发收腿趴下 */
-    const bool rc_lie_down =
-        (switch_is_mid(sw1) && (switch_is_mid(sw2) || switch_is_up(sw2))) ||
-        (stand_rc_drive_entered && switch_is_down(sw1) && switch_is_mid(sw2));
+    const bool rc_lie_down =both_down ||(switch_is_mid(sw1) && (switch_is_mid(sw2) || switch_is_up(sw2))) ||(stand_rc_drive_entered && switch_is_down(sw1) && switch_is_mid(sw2));
 
     if (rc_lie_down)
     {
@@ -1897,9 +1918,8 @@ void ChassisSetMode(void)
         return;
     }
 
-    stand_rc_drive_selected = switch_is_up(sw2);
+    stand_rc_drive_selected = switch_is_up(sw2);//右上
 		///////////////
-		stand_rc_drive_selected = switch_is_up(sw2);
     if (CHASSIS.mode == CHASSIS_FREE && stand_rc_drive_selected)
     {
         stand_rc_drive_entered = true;
